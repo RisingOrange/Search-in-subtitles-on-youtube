@@ -9,6 +9,7 @@ const {
   waitForElement,
   waitForVisible,
   revealPlayerControls,
+  switchToExtensionIframe,
   switchToMainPage,
   saveDiagnostics,
   searchInIframe,
@@ -29,11 +30,14 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
 
   async function getTranscriptPanelState() {
     return driver.executeScript(`
+      // The extension hides panels it scrapes with opacity 0; those aren't visible to the user.
       const expandedPanels = [...document.querySelectorAll('ytd-engagement-panel-section-list-renderer')]
-        .filter((panel) => panel.getAttribute('visibility') === 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED');
+        .filter((panel) => panel.getAttribute('visibility') === 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED'
+          && panel.style.opacity !== '0');
 
       const transcriptPanels = expandedPanels.filter((panel) =>
-        panel.querySelector('transcript-segment-view-model, ytd-transcript-segment-renderer')
+        panel.hasAttribute('data-e2e-transcript-panel')
+        || panel.querySelector('transcript-segment-view-model, ytd-transcript-segment-renderer')
         || panel.querySelector('ytd-transcript-search-panel-renderer, ytd-transcript-renderer')
         || panel.getAttribute('target-id') === 'PAmodern_transcript_view'
         || panel.getAttribute('target-id') === 'engagement-panel-searchable-transcript'
@@ -63,20 +67,26 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
           btn.scrollIntoView({ block: 'center' });
           await new Promise((r) => setTimeout(r, 500));
 
-          const beforeExpanded = [...document.querySelectorAll('ytd-engagement-panel-section-list-renderer')]
-            .filter((panel) => panel.getAttribute('visibility') === 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED')
-            .length;
+          const isExpanded = (panel) =>
+            panel.getAttribute('visibility') === 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED';
+          const expandedBefore = new Set(
+            [...document.querySelectorAll('ytd-engagement-panel-section-list-renderer')].filter(isExpanded)
+          );
 
           btn.click();
 
-          // YouTube's newer watch layouts can take a while to hydrate the
-          // transcript panel contents (spinner shows first), so poll generously.
           const start = Date.now();
           while (Date.now() - start < 15000) {
             const expandedPanels = [...document.querySelectorAll('ytd-engagement-panel-section-list-renderer')]
-              .filter((panel) => panel.getAttribute('visibility') === 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED');
+              .filter(isExpanded);
 
-            const transcriptPanel = expandedPanels.find((panel) =>
+            // YouTube's combined "In this video" panel has no target-id and
+            // shows only a spinner until its segments load (sometimes for
+            // over 15s), so recognise it as the panel our click expanded.
+            const openedPanel = expandedPanels.find((panel) => !expandedBefore.has(panel));
+            if (openedPanel) openedPanel.setAttribute('data-e2e-transcript-panel', '');
+
+            const transcriptPanel = openedPanel || expandedPanels.find((panel) =>
               panel.querySelector('transcript-segment-view-model, ytd-transcript-segment-renderer')
               || panel.querySelector('ytd-transcript-search-panel-renderer, ytd-transcript-renderer')
               || panel.getAttribute('target-id') === 'PAmodern_transcript_view'
@@ -88,7 +98,7 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
                 ok: true,
                 targetId: transcriptPanel.getAttribute('target-id'),
                 expandedPanelCount: expandedPanels.length,
-                beforeExpanded,
+                beforeExpanded: expandedBefore.size,
               });
               return;
             }
@@ -102,6 +112,42 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
         }
       });
     `);
+  }
+
+  // Delay (or, with null, stall) the page's fetch of the transcript panel
+  // contents, to reproduce YouTube's occasionally slow transcript loading.
+  async function delayTranscriptPanelRequests(delayMs) {
+    await driver.executeScript(`
+      const delayMs = arguments[0];
+      window.__e2eOriginalFetch = window.__e2eOriginalFetch || window.fetch;
+      const originalFetch = window.__e2eOriginalFetch;
+      window.fetch = function (input, init) {
+        if (String((input && input.url) || input).includes('/youtubei/v1/get_panel')) {
+          if (delayMs === null) return new Promise(() => {});
+          return new Promise((r) => setTimeout(r, delayMs)).then(() => originalFetch.call(window, input, init));
+        }
+        return originalFetch.call(window, input, init);
+      };
+    `, delayMs);
+  }
+
+  // Ask the content script for the transcript the way the search UI does.
+  // This goes through the real scraper: the search tests replace
+  // Utilities.getSubtitles with a mock, but not the bridge call beneath it.
+  async function requestTranscriptFromExtension() {
+    await switchToExtensionIframe(driver);
+    try {
+      await driver.manage().setTimeouts({ script: 45000 });
+      return await driver.executeAsyncScript(`
+        const done = arguments[arguments.length - 1];
+        Utilities._bridgeCall("YT.GET_PLAYER_CAPTIONS", {}, 40000).then(
+          (data) => done({ cueCount: (data.transcriptCues || []).length }),
+          (error) => done({ error: String(error) })
+        );
+      `);
+    } finally {
+      await switchToMainPage(driver);
+    }
   }
 
   before(async () => {
@@ -356,7 +402,9 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
     }
   });
 
-  it("should leave an already open transcript panel visible when copying transcript", async (t) => {
+  // Runs before the already-open-panel test below, which fills the
+  // extension's transcript cache: with a cached transcript nothing is scraped.
+  it("should close the transcript panel it opened when the transcript never loads", async (t) => {
     skipIfBotBlocked(t);
     try {
       await switchToMainPage(driver);
@@ -366,54 +414,59 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
         assert.fail("YouTube watch page failed to hydrate within the wait + reload budget");
       }
 
+      const stateBefore = await getTranscriptPanelState();
+      await delayTranscriptPanelRequests(null);
+      const result = await requestTranscriptFromExtension();
+      assert.ok(!result.error, `Transcript request failed: ${result.error}`);
+      assert.strictEqual(result.cueCount, 0, "No cues expected while the transcript request is stalled");
+
+      const stateAfter = await getTranscriptPanelState();
+      assert.strictEqual(
+        stateAfter.expandedPanelCount,
+        stateBefore.expandedPanelCount,
+        `The panel the extension opened should be closed again, before: ${JSON.stringify(stateBefore)}, after: ${JSON.stringify(stateAfter)}`
+      );
+    } catch (e) {
+      await saveDiagnostics(driver, "06-close-stalled-transcript-panel");
+      throw e;
+    }
+  });
+
+  it("should leave an already open, still loading transcript panel open when scraping it", async (t) => {
+    skipIfBotBlocked(t);
+    try {
+      await switchToMainPage(driver);
+      // Undo the previous test's stalled transcript request and panel state.
+      await driver.navigate().refresh();
+
+      if (!(await ensureWatchPageHydrated(driver))) {
+        await saveDiagnostics(driver, "07-skeleton-page");
+        assert.fail("YouTube watch page failed to hydrate within the wait + reload budget");
+      }
+
+      // Open the search UI first: opening it takes seconds, and the scrape
+      // must start while the user's panel is still loading.
+      await switchToExtensionIframe(driver);
+      await switchToMainPage(driver);
+
+      // The extension gives a panel it didn't open about 10s to show
+      // transcript markup, so the delay must stay well below that.
+      await delayTranscriptPanelRequests(7000);
       const openResult = await openTranscriptPanelFromPage();
       assert.ok(openResult.ok, `Failed to open transcript panel: ${openResult.error}`);
 
-      const transcriptStateBefore = await getTranscriptPanelState();
+      const result = await requestTranscriptFromExtension();
+      assert.ok(!result.error, `Transcript request failed: ${result.error}`);
+      assert.ok(result.cueCount > 0, `Expected transcript cues once the panel loads, got: ${JSON.stringify(result)}`);
+
+      const stateAfter = await getTranscriptPanelState();
       assert.strictEqual(
-        transcriptStateBefore.transcriptPanelCount,
+        stateAfter.transcriptPanelCount,
         1,
-        `Expected transcript panel to be open before copying, got: ${JSON.stringify(transcriptStateBefore)}`
-      );
-
-      const menuOpened = await openVideoMenu(driver);
-      if (!menuOpened) {
-        await saveDiagnostics(driver, "06-menu-inert");
-        t.skip("YouTube's own three-dot menu did not open this session — not an extension bug");
-        return;
-      }
-
-      const autoInjected = await driver.executeScript(
-        "return !!document.querySelector('#yt-copy-transcript-item')"
-      );
-      if (!autoInjected) {
-        await injectCopyTranscriptMenuItem(driver);
-      }
-
-      const copyItem = await waitForElement(driver, "#yt-copy-transcript-item", 5000);
-      try {
-        await copyItem.click();
-      } catch (clickErr) {
-        // Selenium can fail to scroll items inside YouTube's positioned
-        // dropdown into view — fall back to a direct JS click, but only on a
-        // visible item: JS-clicking one inside a closed dropdown would make
-        // this test pass without exercising the menu at all.
-        assert.ok(
-          await copyItem.isDisplayed(),
-          `Copy transcript item not clickable and not visible: ${clickErr.message}`
-        );
-        await driver.executeScript("arguments[0].click()", copyItem);
-      }
-      await driver.sleep(2000);
-
-      const transcriptStateAfter = await getTranscriptPanelState();
-      assert.strictEqual(
-        transcriptStateAfter.transcriptPanelCount,
-        1,
-        `Transcript panel should remain visible after copying, got: ${JSON.stringify(transcriptStateAfter)}`
+        `The user's transcript panel should stay open and visible, got: ${JSON.stringify(stateAfter)}`
       );
     } catch (e) {
-      await saveDiagnostics(driver, "06-copy-while-transcript-open");
+      await saveDiagnostics(driver, "07-keep-user-transcript-panel");
       throw e;
     }
   });
@@ -424,8 +477,8 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
 // - Modern: transcript-segment-view-model elements, sometimes wrapped in
 //   PAmodern_transcript_view and sometimes in an expanded panel with no target-id
 //
-// The tests above (first suite) use mock subtitles and test the extension's UI plumbing
-// (button injection, iframe, search, seek, copy menu) — they don't exercise real scraping.
+// The search tests in the first suite use mock subtitles. Only its last two tests run the
+// extension's real scraper, and they assert panel handling rather than the scraped text.
 //
 // This suite tests real DOM scraping against the modern transcript panel, which (unlike the
 // old panel) reliably renders content in headless Firefox. It verifies the extension's
