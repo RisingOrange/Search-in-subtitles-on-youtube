@@ -700,7 +700,8 @@
   // Uses transcript-segment-view-model elements inside macro-markers-panel-item-view-model.
   async function scrapeModernTranscriptUI(transcriptPanel) {
     const cues = [];
-    const segments = await waitForSelector(transcriptPanel, 'transcript-segment-view-model');
+    // The combined panel can spin for a long time before its segments arrive.
+    const segments = await waitForSelector(transcriptPanel, 'transcript-segment-view-model', 12000);
 
     if (segments.length === 0) return cues;
 
@@ -727,6 +728,11 @@
     return panel?.getAttribute('visibility') === 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED';
   }
 
+  function getExpandedPanels() {
+    return Array.from(document.querySelectorAll('ytd-engagement-panel-section-list-renderer'))
+      .filter(isExpandedPanel);
+  }
+
   function getTranscriptPanelKind(panel) {
     if (!panel) return null;
 
@@ -749,9 +755,7 @@
     return null;
   }
 
-  function findExpandedTranscriptPanel() {
-    const expandedPanels = Array.from(document.querySelectorAll('ytd-engagement-panel-section-list-renderer'))
-      .filter(isExpandedPanel);
+  function findExpandedTranscriptPanel(expandedPanels = getExpandedPanels()) {
 
     let bestMatch = null;
 
@@ -771,33 +775,7 @@
     return bestMatch;
   }
 
-  function snapshotPanelVisibility() {
-    return new Map(
-      Array.from(document.querySelectorAll('ytd-engagement-panel-section-list-renderer'))
-        .map((panel) => [panel, panel.getAttribute('visibility') || ''])
-    );
-  }
-
-  function findNewlyExpandedTranscriptPanel(previousVisibility) {
-    const expandedPanels = Array.from(document.querySelectorAll('ytd-engagement-panel-section-list-renderer'))
-      .filter(isExpandedPanel);
-
-    for (const panel of expandedPanels) {
-      const prev = previousVisibility.get(panel) || '';
-      if (prev === 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED') continue;
-
-      const kind = getTranscriptPanelKind(panel);
-      if (kind) {
-        return { panel, kind };
-      }
-    }
-
-    return null;
-  }
-
   function hidePanelForScraping(panel) {
-    if (!panel) return null;
-
     const previousStyle = {
       opacity: panel.style.opacity,
       pointerEvents: panel.style.pointerEvents,
@@ -821,43 +799,21 @@
     };
   }
 
-  function waitForPanelToExpand(previousVisibility, maxWait = 5000) {
+  function waitForDomMatch(findMatch, maxWait) {
     return new Promise((resolve) => {
-      const deadline = Date.now() + maxWait;
       let done = false;
-
-      function finish(result) {
+      const finish = (result) => {
         if (done) return;
         done = true;
         observer.disconnect();
         clearTimeout(timeoutId);
         resolve(result);
-      }
-
-      function findCandidate() {
-        return Array.from(document.querySelectorAll('ytd-engagement-panel-section-list-renderer'))
-          .find((panel) => {
-            if (!isExpandedPanel(panel)) return false;
-            const prev = previousVisibility.get(panel) || '';
-            return prev !== 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED';
-          }) || null;
-      }
-
-      const immediateCandidate = findCandidate();
-      if (immediateCandidate) {
-        resolve(immediateCandidate);
-        return;
-      }
+      };
 
       const observer = new MutationObserver(() => {
-        const candidate = findCandidate();
-        if (candidate) {
-          finish(candidate);
-        } else if (Date.now() >= deadline) {
-          finish(null);
-        }
+        const match = findMatch();
+        if (match) finish(match);
       });
-
       observer.observe(document.body, {
         subtree: true,
         childList: true,
@@ -865,72 +821,63 @@
         attributeFilter: ['visibility'],
       });
 
-      const timeoutId = setTimeout(() => finish(findCandidate()), maxWait);
+      const timeoutId = setTimeout(() => finish(findMatch()), maxWait);
     });
   }
 
   // Scrape transcript from DOM (content script can access DOM directly)
   async function scrapeTranscriptFromDOM() {
+    // Only a panel that expanded after our click is ours to hide and close:
+    // a panel the user already had open must stay open.
+    let openedPanel = null;
     let restoreHiddenPanel = null;
-    let openedTranscriptPanel = false;
 
     try {
       // Find transcript button (structural selector, language-agnostic)
       const transcriptBtn = document.querySelector('ytd-video-description-transcript-section-renderer button');
       if (!transcriptBtn) return [];
 
-      const panelVisibilityBeforeOpen = snapshotPanelVisibility();
-      const transcriptPanelBeforeOpen = findExpandedTranscriptPanel();
+      const expandedBefore = new Set(getExpandedPanels());
+      let transcriptPanel = findExpandedTranscriptPanel();
 
-      if (!transcriptPanelBeforeOpen) {
-        const expandedPanelPromise = waitForPanelToExpand(panelVisibilityBeforeOpen, 5000);
+      if (!transcriptPanel) {
+        const panelPromise = waitForDomMatch(() => {
+          // A panel the transcript button expanded is the transcript panel
+          // even before it shows any transcript markup: YouTube's combined
+          // "In this video" panel (Chapters/Transcript chips) has no
+          // target-id and only a spinner until its segments load. The old
+          // panel is recognisable by target-id; anything else the button
+          // opens renders modern segments.
+          const expandedPanels = getExpandedPanels();
+          const expandedPanel = expandedPanels.find((panel) => !expandedBefore.has(panel));
+          if (expandedPanel) {
+            return { panel: expandedPanel, kind: getTranscriptPanelKind(expandedPanel) || 'modern' };
+          }
+          // YouTube may instead reuse an already-expanded wrapper, which only
+          // transcript markup identifies.
+          return findExpandedTranscriptPanel(expandedPanels);
+        }, 10000);
         transcriptBtn.click();
-        openedTranscriptPanel = true;
-
-        const newlyExpandedPanel = await expandedPanelPromise;
-        if (newlyExpandedPanel) {
-          restoreHiddenPanel = hidePanelForScraping(newlyExpandedPanel);
-        }
-      }
-
-      // Poll for a transcript panel to open (up to 5s). Prefer the panel that
-      // became expanded after the click, then fall back to transcript-specific
-      // descendants if YouTube reuses an already-expanded wrapper.
-      let transcriptPanel = transcriptPanelBeforeOpen;
-      const panelWaitStart = Date.now();
-      while (Date.now() - panelWaitStart < 5000) {
-        transcriptPanel = transcriptPanel
-          || findNewlyExpandedTranscriptPanel(panelVisibilityBeforeOpen)
-          || findExpandedTranscriptPanel();
-        if (transcriptPanel) break;
-        await new Promise(r => setTimeout(r, 300));
+        transcriptPanel = await panelPromise;
       }
       if (!transcriptPanel) return [];
 
-      let transcriptCues = [];
-      const { panel: openPanel, kind } = transcriptPanel;
-      if (openedTranscriptPanel && !restoreHiddenPanel) {
-        restoreHiddenPanel = hidePanelForScraping(openPanel);
+      const { panel, kind } = transcriptPanel;
+      if (!expandedBefore.has(panel)) {
+        openedPanel = panel;
+        restoreHiddenPanel = hidePanelForScraping(panel);
       }
 
-      if (kind === 'modern') {
-        transcriptCues = await scrapeModernTranscriptUI(openPanel);
-      } else {
-        transcriptCues = await scrapeOldTranscriptUI(openPanel);
-      }
-
-      // Close whichever panel was opened
-      if (openedTranscriptPanel && openPanel) {
-        const closeBtn = openPanel.querySelector('#visibility-button button');
-        if (closeBtn) {
-          closeBtn.click();
-          await new Promise(r => setTimeout(r, 300));
-        }
-      }
-
-      return transcriptCues;
+      return kind === 'modern'
+        ? await scrapeModernTranscriptUI(panel)
+        : await scrapeOldTranscriptUI(panel);
     } finally {
-      // Always clean up temporary hiding
+      // Close before un-hiding, so the panel never flashes into view.
+      const closeBtn = openedPanel?.querySelector('#visibility-button button');
+      if (closeBtn) {
+        closeBtn.click();
+        await new Promise(r => setTimeout(r, 300));
+      }
       if (restoreHiddenPanel) restoreHiddenPanel();
     }
   }

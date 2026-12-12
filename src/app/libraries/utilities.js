@@ -109,9 +109,12 @@ window.Utilities = {
       return [];
     }
   },
+  // Must exceed the content script's worst-case scrape: 10s to find the
+  // transcript panel, 12s for its segments, 5s for their text.
+  SUBTITLES_TIMEOUT_MS: 30000,
   async getSubtitles() {
     try {
-      const data = await Utilities._bridgeCall("YT.GET_PLAYER_CAPTIONS", {}, 15000);
+      const data = await Utilities._bridgeCall("YT.GET_PLAYER_CAPTIONS", {}, Utilities.SUBTITLES_TIMEOUT_MS);
       const transcriptCues = data.transcriptCues || [];
 
       if (transcriptCues.length > 0) {
