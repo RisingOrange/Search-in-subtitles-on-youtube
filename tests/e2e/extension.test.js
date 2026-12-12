@@ -140,12 +140,10 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
   async function requestTranscriptFromExtension() {
     await switchToExtensionIframe(driver);
     try {
-      // Same bridge timeout as Utilities.getSubtitles, so a scrape that is
-      // too slow for the search UI fails here too.
-      await driver.manage().setTimeouts({ script: 35000 });
+      await driver.manage().setTimeouts({ script: 60000 });
       return await driver.executeAsyncScript(`
         const done = arguments[arguments.length - 1];
-        Utilities._bridgeCall("YT.GET_PLAYER_CAPTIONS", {}, 30000).then(
+        Utilities._bridgeCall("YT.GET_PLAYER_CAPTIONS", {}, Utilities.SUBTITLES_TIMEOUT_MS).then(
           (data) => done({ cueCount: (data.transcriptCues || []).length }),
           (error) => done({ error: String(error) })
         );
@@ -422,22 +420,27 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
       const stateBefore = await getTranscriptPanelState();
       await delayTranscriptPanelRequests(null);
       await driver.executeScript(`
+        const expandedPanels = () => [...document.querySelectorAll('ytd-engagement-panel-section-list-renderer')]
+          .filter((panel) => panel.getAttribute('visibility') === 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED');
+        const expandedBefore = new Set(expandedPanels());
         window.__e2ePanelExpanded = false;
-        new MutationObserver((records) => {
-          if (records.some((r) => r.target.getAttribute('visibility') === 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED')) {
-            window.__e2ePanelExpanded = true;
-          }
-        }).observe(document.body, { subtree: true, attributes: true, attributeFilter: ['visibility'] });
+        window.__e2ePanelObserver = new MutationObserver(() => {
+          if (expandedPanels().some((panel) => !expandedBefore.has(panel))) window.__e2ePanelExpanded = true;
+        });
+        window.__e2ePanelObserver.observe(document.body, {
+          subtree: true, childList: true, attributes: true, attributeFilter: ['visibility'],
+        });
       `);
       const result = await requestTranscriptFromExtension();
       assert.ok(!result.error, `Transcript request failed: ${result.error}`);
       assert.strictEqual(result.cueCount, 0, "No cues expected while the transcript request is stalled");
 
-      const [stalledRequests, panelExpanded] = await driver.executeScript(
-        "return [window.__e2eTranscriptPanelRequests, window.__e2ePanelExpanded]"
-      );
+      const [stalledRequests, panelExpanded] = await driver.executeScript(`
+        window.__e2ePanelObserver.disconnect();
+        return [window.__e2eTranscriptPanelRequests, window.__e2ePanelExpanded];
+      `);
       assert.ok(stalledRequests > 0, "The extension should have requested the transcript panel");
-      assert.ok(panelExpanded, "The extension should have expanded a transcript panel");
+      assert.ok(panelExpanded, "The extension should have expanded a panel");
 
       const stateAfter = await getTranscriptPanelState();
       assert.strictEqual(
@@ -476,6 +479,18 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
       await delayTranscriptPanelRequests(4000);
       const openResult = await openTranscriptPanelFromPage();
       assert.ok(openResult.ok, `Failed to open transcript panel: ${openResult.error}`);
+
+      // Otherwise the extension would just find a loaded transcript panel,
+      // and this test would not exercise the loading case at all.
+      const [delayedRequests, stillLoading] = await driver.executeScript(`
+        const panel = document.querySelector('[data-e2e-transcript-panel]');
+        return [
+          window.__e2eTranscriptPanelRequests,
+          !!panel && !panel.querySelector('transcript-segment-view-model, ytd-transcript-segment-renderer'),
+        ];
+      `);
+      assert.ok(delayedRequests > 0, "Opening the panel should have requested its contents");
+      assert.ok(stillLoading, "The panel should still be loading when the extension scrapes it");
 
       const result = await requestTranscriptFromExtension();
       assert.ok(!result.error, `Transcript request failed: ${result.error}`);

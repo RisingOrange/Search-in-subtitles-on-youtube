@@ -755,8 +755,7 @@
     return null;
   }
 
-  function findExpandedTranscriptPanel() {
-    const expandedPanels = getExpandedPanels();
+  function findExpandedTranscriptPanel(expandedPanels = getExpandedPanels()) {
 
     let bestMatch = null;
 
@@ -774,10 +773,6 @@
     }
 
     return bestMatch;
-  }
-
-  function findNewlyExpandedPanel(expandedBefore) {
-    return getExpandedPanels().find((panel) => !expandedBefore.has(panel)) || null;
   }
 
   function hidePanelForScraping(panel) {
@@ -804,36 +799,21 @@
     };
   }
 
-  // Resolve with the first non-null findCandidate() result, checked on every
-  // DOM change, or with null after maxWait.
-  function waitForPanel(findCandidate, maxWait) {
+  function waitForDomMatch(findMatch, maxWait) {
     return new Promise((resolve) => {
-      const deadline = Date.now() + maxWait;
       let done = false;
-
-      function finish(result) {
+      const finish = (result) => {
         if (done) return;
         done = true;
         observer.disconnect();
         clearTimeout(timeoutId);
         resolve(result);
-      }
-
-      const immediateCandidate = findCandidate();
-      if (immediateCandidate) {
-        resolve(immediateCandidate);
-        return;
-      }
+      };
 
       const observer = new MutationObserver(() => {
-        const candidate = findCandidate();
-        if (candidate) {
-          finish(candidate);
-        } else if (Date.now() >= deadline) {
-          finish(null);
-        }
+        const match = findMatch();
+        if (match) finish(match);
       });
-
       observer.observe(document.body, {
         subtree: true,
         childList: true,
@@ -841,7 +821,7 @@
         attributeFilter: ['visibility'],
       });
 
-      const timeoutId = setTimeout(() => finish(findCandidate()), maxWait);
+      const timeoutId = setTimeout(() => finish(findMatch()), maxWait);
     });
   }
 
@@ -861,20 +841,21 @@
       let transcriptPanel = findExpandedTranscriptPanel();
 
       if (!transcriptPanel) {
-        const panelPromise = waitForPanel(() => {
+        const panelPromise = waitForDomMatch(() => {
           // A panel the transcript button expanded is the transcript panel
           // even before it shows any transcript markup: YouTube's combined
           // "In this video" panel (Chapters/Transcript chips) has no
           // target-id and only a spinner until its segments load. The old
           // panel is recognisable by target-id; anything else the button
           // opens renders modern segments.
-          const expandedPanel = findNewlyExpandedPanel(expandedBefore);
+          const expandedPanels = getExpandedPanels();
+          const expandedPanel = expandedPanels.find((panel) => !expandedBefore.has(panel));
           if (expandedPanel) {
             return { panel: expandedPanel, kind: getTranscriptPanelKind(expandedPanel) || 'modern' };
           }
           // YouTube may instead reuse an already-expanded wrapper, which only
           // transcript markup identifies.
-          return findExpandedTranscriptPanel();
+          return findExpandedTranscriptPanel(expandedPanels);
         }, 10000);
         transcriptBtn.click();
         transcriptPanel = await panelPromise;
