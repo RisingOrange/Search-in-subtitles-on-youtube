@@ -2,6 +2,7 @@
   "private": true,
   "webExt": {
     "ignoreFiles": [
+      "notes",
       "scripts",
       "tests",
       "dist",
