@@ -32,6 +32,7 @@ read_credential() {
     END { if (count == 1) print value }
   ' "$CREDENTIALS_FILE"
 }
+unset API_KEY API_SECRET  # drop an export attribute inherited from the caller
 API_KEY="$(read_credential WEB_EXT_API_KEY)"
 API_SECRET="$(read_credential WEB_EXT_API_SECRET)"
 if [ -z "$API_KEY" ] || [ -z "$API_SECRET" ]; then
@@ -39,8 +40,8 @@ if [ -z "$API_KEY" ] || [ -z "$API_SECRET" ]; then
   exit 1
 fi
 
-git fetch -q origin main
-RELEASE_SHA="$(git rev-parse FETCH_HEAD)"
+git fetch -q origin "+refs/heads/main:refs/remotes/origin/main"
+RELEASE_SHA="$(git rev-parse refs/remotes/origin/main)"
 if [ "$(git rev-parse HEAD)" != "$RELEASE_SHA" ]; then
   echo "Error: check out the latest origin/main ($(git rev-parse --short "$RELEASE_SHA")) to release" >&2
   exit 1
@@ -54,9 +55,8 @@ trap 'rm -rf "$EXPORT_DIR"' EXIT
 git archive "$RELEASE_SHA" | tar -x -C "$EXPORT_DIR"
 VERSION="$(node -p "require(process.argv[1]).version" "$EXPORT_DIR/manifest.json")"
 
-answer=""
-read -r -p "Submit version $VERSION ($(git rev-parse --short "$RELEASE_SHA")) to addons.mozilla.org? [y/N] " answer || true
-if [[ "$answer" != [yY] ]]; then
+if ! read -r -p "Submit version $VERSION ($(git rev-parse --short "$RELEASE_SHA")) to addons.mozilla.org? [y/N] " answer \
+  || [[ "$answer" != [yY] ]]; then
   echo "Aborted."
   exit 1
 fi
