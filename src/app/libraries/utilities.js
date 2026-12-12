@@ -111,7 +111,9 @@ window.Utilities = {
   },
   async getSubtitles() {
     try {
-      const data = await Utilities._bridgeCall("YT.GET_PLAYER_CAPTIONS", {}, 15000);
+      // Must exceed the content script's worst-case scrape: 10s to find the
+      // transcript panel, 12s for its segments, 5s for their text.
+      const data = await Utilities._bridgeCall("YT.GET_PLAYER_CAPTIONS", {}, 30000);
       const transcriptCues = data.transcriptCues || [];
 
       if (transcriptCues.length > 0) {

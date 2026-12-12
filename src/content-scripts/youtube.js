@@ -700,8 +700,7 @@
   // Uses transcript-segment-view-model elements inside macro-markers-panel-item-view-model.
   async function scrapeModernTranscriptUI(transcriptPanel) {
     const cues = [];
-    // The combined panel can spin for a long time before segments arrive. Keep
-    // the whole scrape under the search iframe's 15s bridge timeout.
+    // The combined panel can spin for a long time before its segments arrive.
     const segments = await waitForSelector(transcriptPanel, 'transcript-segment-view-model', 12000);
 
     if (segments.length === 0) return cues;
@@ -729,6 +728,11 @@
     return panel?.getAttribute('visibility') === 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED';
   }
 
+  function getExpandedPanels() {
+    return Array.from(document.querySelectorAll('ytd-engagement-panel-section-list-renderer'))
+      .filter(isExpandedPanel);
+  }
+
   function getTranscriptPanelKind(panel) {
     if (!panel) return null;
 
@@ -752,8 +756,7 @@
   }
 
   function findExpandedTranscriptPanel() {
-    const expandedPanels = Array.from(document.querySelectorAll('ytd-engagement-panel-section-list-renderer'))
-      .filter(isExpandedPanel);
+    const expandedPanels = getExpandedPanels();
 
     let bestMatch = null;
 
@@ -773,21 +776,11 @@
     return bestMatch;
   }
 
-  function snapshotExpandedPanels() {
-    return new Set(
-      Array.from(document.querySelectorAll('ytd-engagement-panel-section-list-renderer'))
-        .filter(isExpandedPanel)
-    );
-  }
-
   function findNewlyExpandedPanel(expandedBefore) {
-    return Array.from(document.querySelectorAll('ytd-engagement-panel-section-list-renderer'))
-      .find((panel) => isExpandedPanel(panel) && !expandedBefore.has(panel)) || null;
+    return getExpandedPanels().find((panel) => !expandedBefore.has(panel)) || null;
   }
 
   function hidePanelForScraping(panel) {
-    if (!panel) return null;
-
     const previousStyle = {
       opacity: panel.style.opacity,
       pointerEvents: panel.style.pointerEvents,
@@ -811,7 +804,9 @@
     };
   }
 
-  function waitForPanelToExpand(expandedBefore, maxWait = 5000) {
+  // Resolve with the first non-null findCandidate() result, checked on every
+  // DOM change, or with null after maxWait.
+  function waitForPanel(findCandidate, maxWait) {
     return new Promise((resolve) => {
       const deadline = Date.now() + maxWait;
       let done = false;
@@ -823,8 +818,6 @@
         clearTimeout(timeoutId);
         resolve(result);
       }
-
-      const findCandidate = () => findNewlyExpandedPanel(expandedBefore);
 
       const immediateCandidate = findCandidate();
       if (immediateCandidate) {
@@ -864,31 +857,27 @@
       const transcriptBtn = document.querySelector('ytd-video-description-transcript-section-renderer button');
       if (!transcriptBtn) return [];
 
-      const expandedBefore = snapshotExpandedPanels();
-      // A panel the transcript button expanded is the transcript panel even
-      // before it shows any transcript markup: YouTube's combined "In this
-      // video" panel (Chapters/Transcript chips) has no target-id and only a
-      // spinner until its segments load. The old panel is recognisable by
-      // target-id; anything else the button opens renders modern segments.
-      const asTranscriptPanel = (panel) => ({ panel, kind: getTranscriptPanelKind(panel) || 'modern' });
+      const expandedBefore = new Set(getExpandedPanels());
       let transcriptPanel = findExpandedTranscriptPanel();
 
       if (!transcriptPanel) {
-        const expandedPanelPromise = waitForPanelToExpand(expandedBefore, 5000);
+        const panelPromise = waitForPanel(() => {
+          // A panel the transcript button expanded is the transcript panel
+          // even before it shows any transcript markup: YouTube's combined
+          // "In this video" panel (Chapters/Transcript chips) has no
+          // target-id and only a spinner until its segments load. The old
+          // panel is recognisable by target-id; anything else the button
+          // opens renders modern segments.
+          const expandedPanel = findNewlyExpandedPanel(expandedBefore);
+          if (expandedPanel) {
+            return { panel: expandedPanel, kind: getTranscriptPanelKind(expandedPanel) || 'modern' };
+          }
+          // YouTube may instead reuse an already-expanded wrapper, which only
+          // transcript markup identifies.
+          return findExpandedTranscriptPanel();
+        }, 10000);
         transcriptBtn.click();
-
-        const expandedPanel = await expandedPanelPromise;
-        if (expandedPanel) transcriptPanel = asTranscriptPanel(expandedPanel);
-      }
-
-      // The panel can expand after the observer gives up, and YouTube may
-      // instead reuse an already-expanded wrapper.
-      const panelWaitStart = Date.now();
-      while (!transcriptPanel) {
-        const expandedPanel = findNewlyExpandedPanel(expandedBefore);
-        transcriptPanel = expandedPanel ? asTranscriptPanel(expandedPanel) : findExpandedTranscriptPanel();
-        if (transcriptPanel || Date.now() - panelWaitStart >= 5000) break;
-        await new Promise(r => setTimeout(r, 300));
+        transcriptPanel = await panelPromise;
       }
       if (!transcriptPanel) return [];
 

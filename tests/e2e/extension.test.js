@@ -9,6 +9,7 @@ const {
   waitForElement,
   waitForVisible,
   revealPlayerControls,
+  ensureSearchIframeOpen,
   switchToExtensionIframe,
   switchToMainPage,
   saveDiagnostics,
@@ -30,12 +31,12 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
 
   async function getTranscriptPanelState() {
     return driver.executeScript(`
-      // The extension hides panels it scrapes with opacity 0; those aren't visible to the user.
       const expandedPanels = [...document.querySelectorAll('ytd-engagement-panel-section-list-renderer')]
-        .filter((panel) => panel.getAttribute('visibility') === 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED'
-          && panel.style.opacity !== '0');
+        .filter((panel) => panel.getAttribute('visibility') === 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED');
 
-      const transcriptPanels = expandedPanels.filter((panel) =>
+      // The extension hides panels it scrapes with opacity 0, so only count
+      // a transcript panel the user can see.
+      const transcriptPanels = expandedPanels.filter((panel) => panel.style.opacity !== '0').filter((panel) =>
         panel.hasAttribute('data-e2e-transcript-panel')
         || panel.querySelector('transcript-segment-view-model, ytd-transcript-segment-renderer')
         || panel.querySelector('ytd-transcript-search-panel-renderer, ytd-transcript-renderer')
@@ -116,13 +117,15 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
 
   // Delay (or, with null, stall) the page's fetch of the transcript panel
   // contents, to reproduce YouTube's occasionally slow transcript loading.
+  // Install at most once per page load.
   async function delayTranscriptPanelRequests(delayMs) {
     await driver.executeScript(`
       const delayMs = arguments[0];
-      window.__e2eOriginalFetch = window.__e2eOriginalFetch || window.fetch;
-      const originalFetch = window.__e2eOriginalFetch;
+      const originalFetch = window.fetch;
+      window.__e2eTranscriptPanelRequests = 0;
       window.fetch = function (input, init) {
         if (String((input && input.url) || input).includes('/youtubei/v1/get_panel')) {
+          window.__e2eTranscriptPanelRequests++;
           if (delayMs === null) return new Promise(() => {});
           return new Promise((r) => setTimeout(r, delayMs)).then(() => originalFetch.call(window, input, init));
         }
@@ -137,10 +140,12 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
   async function requestTranscriptFromExtension() {
     await switchToExtensionIframe(driver);
     try {
-      await driver.manage().setTimeouts({ script: 45000 });
+      // Same bridge timeout as Utilities.getSubtitles, so a scrape that is
+      // too slow for the search UI fails here too.
+      await driver.manage().setTimeouts({ script: 35000 });
       return await driver.executeAsyncScript(`
         const done = arguments[arguments.length - 1];
-        Utilities._bridgeCall("YT.GET_PLAYER_CAPTIONS", {}, 40000).then(
+        Utilities._bridgeCall("YT.GET_PLAYER_CAPTIONS", {}, 30000).then(
           (data) => done({ cueCount: (data.transcriptCues || []).length }),
           (error) => done({ error: String(error) })
         );
@@ -416,9 +421,23 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
 
       const stateBefore = await getTranscriptPanelState();
       await delayTranscriptPanelRequests(null);
+      await driver.executeScript(`
+        window.__e2ePanelExpanded = false;
+        new MutationObserver((records) => {
+          if (records.some((r) => r.target.getAttribute('visibility') === 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED')) {
+            window.__e2ePanelExpanded = true;
+          }
+        }).observe(document.body, { subtree: true, attributes: true, attributeFilter: ['visibility'] });
+      `);
       const result = await requestTranscriptFromExtension();
       assert.ok(!result.error, `Transcript request failed: ${result.error}`);
       assert.strictEqual(result.cueCount, 0, "No cues expected while the transcript request is stalled");
+
+      const [stalledRequests, panelExpanded] = await driver.executeScript(
+        "return [window.__e2eTranscriptPanelRequests, window.__e2ePanelExpanded]"
+      );
+      assert.ok(stalledRequests > 0, "The extension should have requested the transcript panel");
+      assert.ok(panelExpanded, "The extension should have expanded a transcript panel");
 
       const stateAfter = await getTranscriptPanelState();
       assert.strictEqual(
@@ -436,8 +455,12 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
     skipIfBotBlocked(t);
     try {
       await switchToMainPage(driver);
-      // Undo the previous test's stalled transcript request and panel state.
-      await driver.navigate().refresh();
+      // Reload to drop the previous test's stalled request and fetch wrapper.
+      await openYouTubeVideo(driver, TEST_VIDEO.url);
+      if (driver._botChallengeDetected || driver._navigationTimedOut) {
+        t.skip("YouTube blocked or timed out reloading the video — not an extension bug");
+        return;
+      }
 
       if (!(await ensureWatchPageHydrated(driver))) {
         await saveDiagnostics(driver, "07-skeleton-page");
@@ -446,12 +469,11 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
 
       // Open the search UI first: opening it takes seconds, and the scrape
       // must start while the user's panel is still loading.
-      await switchToExtensionIframe(driver);
-      await switchToMainPage(driver);
+      await ensureSearchIframeOpen(driver);
 
-      // The extension gives a panel it didn't open about 10s to show
-      // transcript markup, so the delay must stay well below that.
-      await delayTranscriptPanelRequests(7000);
+      // The extension gives a panel it didn't open 10s to show transcript
+      // markup; the delay plus YouTube's own latency must fit inside that.
+      await delayTranscriptPanelRequests(4000);
       const openResult = await openTranscriptPanelFromPage();
       assert.ok(openResult.ok, `Failed to open transcript panel: ${openResult.error}`);
 
