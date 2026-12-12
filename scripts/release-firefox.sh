@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
 #
-# Submit the version in manifest.json to addons.mozilla.org (listed channel).
-# Mozilla reviews it before it reaches users; this script only submits.
-#
-# Usage:
-#   ./scripts/release-firefox.sh
+# Submit the version in manifest.json at origin/main to addons.mozilla.org
+# (listed channel). Mozilla reviews it before it reaches users; this script
+# only submits.
 #
 # Credentials file (mode 600), from https://addons.mozilla.org/developers/addon/api/key/:
 #   ${XDG_CONFIG_HOME:-$HOME/.config}/yt-search-amo-credentials
@@ -21,45 +19,63 @@ if [ ! -r "$CREDENTIALS_FILE" ]; then
   echo "Error: credentials file not found: $CREDENTIALS_FILE" >&2
   exit 1
 fi
-WEB_EXT_API_KEY="$(sed -n 's/^WEB_EXT_API_KEY=//p' "$CREDENTIALS_FILE")"
-WEB_EXT_API_SECRET="$(sed -n 's/^WEB_EXT_API_SECRET=//p' "$CREDENTIALS_FILE")"
-if [ -z "$WEB_EXT_API_KEY" ] || [ -z "$WEB_EXT_API_SECRET" ]; then
-  echo "Error: $CREDENTIALS_FILE must define WEB_EXT_API_KEY and WEB_EXT_API_SECRET" >&2
-  exit 1
-fi
-export WEB_EXT_API_KEY WEB_EXT_API_SECRET
 
-if [ "$(git rev-parse --abbrev-ref HEAD)" != "main" ]; then
-  echo "Error: release from main" >&2
+# Prints the value of a KEY=VALUE line, or nothing unless the key occurs
+# exactly once. Tolerates CRLF line endings and trailing whitespace.
+read_credential() {
+  awk -v key="$1" '
+    index($0, key "=") == 1 {
+      value = substr($0, length(key) + 2)
+      sub(/[ \t\r]+$/, "", value)
+      count++
+    }
+    END { if (count == 1) print value }
+  ' "$CREDENTIALS_FILE"
+}
+API_KEY="$(read_credential WEB_EXT_API_KEY)"
+API_SECRET="$(read_credential WEB_EXT_API_SECRET)"
+if [ -z "$API_KEY" ] || [ -z "$API_SECRET" ]; then
+  echo "Error: $CREDENTIALS_FILE must set WEB_EXT_API_KEY and WEB_EXT_API_SECRET exactly once each" >&2
   exit 1
 fi
+
 git fetch -q origin main
-if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
-  echo "Error: local main differs from origin/main" >&2
-  exit 1
-fi
-
-VERSION="$(node -p "require('./manifest.json').version")"
-read -r -p "Submit version $VERSION ($(git rev-parse --short HEAD)) to addons.mozilla.org? [y/N] " answer
-if [ "$answer" != "y" ] && [ "$answer" != "Y" ]; then
-  echo "Aborted."
+RELEASE_SHA="$(git rev-parse FETCH_HEAD)"
+if [ "$(git rev-parse HEAD)" != "$RELEASE_SHA" ]; then
+  echo "Error: check out the latest origin/main ($(git rev-parse --short "$RELEASE_SHA")) to release" >&2
   exit 1
 fi
 
 # web-ext packages every file in the source dir that webExt.ignoreFiles
-# doesn't exclude, including git-ignored ones (a local notes/ folder once
-# shipped this way). Building from an export of HEAD ships committed files only.
+# doesn't exclude, git-ignored ones included, so build from an export of the
+# release commit rather than the working tree.
 EXPORT_DIR="$(mktemp -d)"
 trap 'rm -rf "$EXPORT_DIR"' EXIT
-git archive HEAD | tar -x -C "$EXPORT_DIR"
+git archive "$RELEASE_SHA" | tar -x -C "$EXPORT_DIR"
+VERSION="$(node -p "require(process.argv[1]).version" "$EXPORT_DIR/manifest.json")"
 
-# Run from the export so web-ext reads its webExt config from the exported
-# package.json. --approval-timeout=0 returns once the version is submitted
+answer=""
+read -r -p "Submit version $VERSION ($(git rev-parse --short "$RELEASE_SHA")) to addons.mozilla.org? [y/N] " answer || true
+if [[ "$answer" != [yY] ]]; then
+  echo "Aborted."
+  exit 1
+fi
+
+# web-ext also takes options from WEB_EXT_* variables and from config files in
+# the home directory (e.g. a sourceDir or amoBaseUrl), so clear inherited
+# variables, skip config discovery and pin the source dir. The credentials go
+# to web-ext only. --approval-timeout=0 returns once the version is submitted
 # instead of waiting for Mozilla's review.
-cd "$EXPORT_DIR"
-"$REPO_DIR/node_modules/.bin/web-ext" sign \
+for var in $(compgen -e | grep '^WEB_EXT_' || true); do
+  unset "$var"
+done
+WEB_EXT_API_KEY="$API_KEY" WEB_EXT_API_SECRET="$API_SECRET" \
+  "$REPO_DIR/node_modules/.bin/web-ext" sign \
+  --no-config-discovery \
+  --config="$EXPORT_DIR/package.json" \
+  --source-dir="$EXPORT_DIR" \
+  --artifacts-dir="$REPO_DIR/web-ext-artifacts" \
   --channel=listed \
-  --approval-timeout=0 \
-  --artifacts-dir="$REPO_DIR/web-ext-artifacts"
+  --approval-timeout=0
 
 echo "Submitted $VERSION. Track the review at https://addons.mozilla.org/developers/addons"
