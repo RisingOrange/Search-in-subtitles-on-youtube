@@ -15,6 +15,10 @@ web-ext build              # outputs to web-ext-artifacts/
 # Run in Firefox with auto-reload for development
 web-ext run
 
+# Submit the manifest.json version to addons.mozilla.org (from an up-to-date main;
+# reads API credentials from ~/.config/yt-search-amo-credentials)
+npm run release:firefox
+
 # After version changes, update manifest.json "version" field
 ```
 

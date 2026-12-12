@@ -15,7 +15,8 @@
   },
   "scripts": {
     "test": "node --test --test-concurrency=1 tests/e2e/*.test.js",
-    "test:build": "npx web-ext build --overwrite-dest --artifacts-dir=dist/web-ext-artifacts"
+    "test:build": "npx web-ext build --overwrite-dest --artifacts-dir=dist/web-ext-artifacts",
+    "release:firefox": "./scripts/release-firefox.sh"
   },
   "devDependencies": {
     "geckodriver": "^4.5.1",
