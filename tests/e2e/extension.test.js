@@ -90,6 +90,8 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
   // Click the description's transcript button and tag the panel it opens
   // with data-e2e-transcript-panel.
   async function openTranscriptPanelFromPage() {
+    // The description, which holds the button, can render after the page counts as hydrated.
+    await waitForElement(driver, "ytd-video-description-transcript-section-renderer button", 15000);
     return driver.executeScript(`
       return new Promise(async (resolve) => {
         try {
@@ -485,8 +487,11 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
 
       // Load the extension's iframe first, so the scrape starts while the
       // user's panel is still loading.
-      await switchToLoadedExtensionIframe(driver);
-      await switchToMainPage(driver);
+      try {
+        await switchToLoadedExtensionIframe(driver);
+      } finally {
+        await switchToMainPage(driver);
+      }
 
       // The extension gives a panel it didn't open 10s to show transcript
       // markup; the delay plus YouTube's own latency must fit inside that.
@@ -525,9 +530,9 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
 
 // The search tests in the first suite use mock subtitles, and its real-scraper
 // tests assert panel handling rather than the scraped cues. This suite checks
-// the cues' text and timestamps. Its video was picked because its transcript
-// used YouTube's modern segment UI (transcript-segment-view-model), which,
-// unlike the old UI, reliably renders in headless Firefox.
+// the cues' text and timestamps, on a video whose transcript renders reliably
+// in headless Firefox (YouTube serves it the modern segment UI,
+// transcript-segment-view-model, rather than the old one).
 describe("Modern Transcript UI", { timeout: 600000 }, () => {
   let driver;
   let skipReason = null;
