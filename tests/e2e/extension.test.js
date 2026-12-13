@@ -588,6 +588,8 @@ describe("Modern Transcript UI", { timeout: 600000 }, () => {
       `);
       await driver.sleep(1500);
 
+      // Finding the panel and waiting for its segments can take ~36s.
+      await driver.manage().setTimeouts({ script: 60000 });
       const result = await driver.executeScript(`
         return new Promise(async (resolve) => {
           try {
@@ -596,18 +598,29 @@ describe("Modern Transcript UI", { timeout: 600000 }, () => {
 
             btn.scrollIntoView({ block: 'center' });
             await new Promise(r => setTimeout(r, 500));
-            btn.click();
-            await new Promise(r => setTimeout(r, 3000));
 
-            const expandedPanels = [...document.querySelectorAll('ytd-engagement-panel-section-list-renderer')]
+            const getExpandedPanels = () => [...document.querySelectorAll('ytd-engagement-panel-section-list-renderer')]
               .filter((panel) => panel.getAttribute('visibility') === 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED');
+            const expandedBefore = new Set(getExpandedPanels());
 
-            const panel = expandedPanels.find((candidate) =>
-              candidate.querySelector('transcript-segment-view-model, ytd-transcript-segment-renderer')
-              || candidate.querySelector('ytd-transcript-search-panel-renderer, ytd-transcript-renderer')
-              || candidate.getAttribute('target-id') === 'PAmodern_transcript_view'
-              || candidate.getAttribute('target-id') === 'engagement-panel-searchable-transcript'
-            );
+            btn.click();
+
+            // YouTube's combined "In this video" panel has no target-id and
+            // shows only a spinner until its segments load, so the panel our
+            // click expanded is the transcript panel even without markup.
+            let panel = null;
+            const findStart = Date.now();
+            while (!panel && Date.now() - findStart < 10000) {
+              const expandedPanels = getExpandedPanels();
+              panel = expandedPanels.find((candidate) => !expandedBefore.has(candidate))
+                || expandedPanels.find((candidate) =>
+                  candidate.querySelector('transcript-segment-view-model, ytd-transcript-segment-renderer')
+                  || candidate.querySelector('ytd-transcript-search-panel-renderer, ytd-transcript-renderer')
+                  || candidate.getAttribute('target-id') === 'PAmodern_transcript_view'
+                  || candidate.getAttribute('target-id') === 'engagement-panel-searchable-transcript'
+                );
+              if (!panel) await new Promise(r => setTimeout(r, 300));
+            }
             if (!panel) {
               // Collect diagnostics about all panels
               const allPanels = [...document.querySelectorAll('ytd-engagement-panel-section-list-renderer')].map(p => ({
@@ -617,11 +630,6 @@ describe("Modern Transcript UI", { timeout: 600000 }, () => {
               resolve({ error: 'no transcript panel opened. Panels: ' + JSON.stringify(allPanels) });
               return;
             }
-            const panelType = panel.querySelector('transcript-segment-view-model')
-              || panel.getAttribute('target-id') === 'PAmodern_transcript_view'
-              || panel.querySelector('ytd-transcript-search-panel-renderer')
-              ? 'modern'
-              : 'old';
             const getElementText = (el) => (el?.innerText || el?.textContent || '').trim();
             const getModernSegmentText = (seg) => {
               const txtEl = seg.querySelector(
@@ -642,20 +650,22 @@ describe("Modern Transcript UI", { timeout: 600000 }, () => {
               return textLines.join(' ').trim();
             };
 
-            // Wait for segments to appear (up to 8s)
-            const segSelector = panelType === 'modern'
-              ? 'transcript-segment-view-model'
-              : 'ytd-transcript-segment-renderer';
-            let segments;
+            // A loading panel carries no other markup, so the segments that
+            // render decide the panel type. This waits longer than the
+            // extension's 12s because it checks selectors, not load time.
+            let segments = [];
+            let panelType = null;
             const start = Date.now();
-            while (Date.now() - start < 8000) {
-              segments = panel.querySelectorAll(segSelector);
-              if (segments.length > 0) break;
+            while (Date.now() - start < 20000) {
+              segments = panel.querySelectorAll('transcript-segment-view-model');
+              if (segments.length > 0) { panelType = 'modern'; break; }
+              segments = panel.querySelectorAll('ytd-transcript-segment-renderer');
+              if (segments.length > 0) { panelType = 'old'; break; }
               await new Promise(r => setTimeout(r, 300));
             }
 
-            if (!segments || segments.length === 0) {
-              resolve({ error: 'no transcript-segment-view-model elements found in ' + panelType + ' panel' });
+            if (!panelType) {
+              resolve({ error: 'no transcript segments rendered in panel ' + panel.getAttribute('target-id') + ' within 20s' });
               return;
             }
 
