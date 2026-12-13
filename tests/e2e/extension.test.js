@@ -9,7 +9,6 @@ const {
   waitForElement,
   waitForVisible,
   revealPlayerControls,
-  ensureSearchIframeOpen,
   switchToMainPage,
   saveDiagnostics,
   searchInIframe,
@@ -44,20 +43,27 @@ async function getTranscriptPanelState(driver) {
   `);
 }
 
-// Ask the content script for the transcript the way the search UI does. The
-// content script only answers messages from the extension's iframe, which
-// exists (hidden) once the player controls render, before anyone opens the
-// search UI. This runs the real scraper: the search tests replace
-// Utilities.getSubtitles with a mock, but not the bridge call beneath it.
-async function requestTranscriptFromExtension(driver) {
+// The content script only answers messages from the extension's iframe,
+// which exists (hidden) once the player controls render, before anyone opens
+// the search UI. Leaves the driver switched into the iframe.
+async function switchToLoadedExtensionIframe(driver) {
   const iframe = await waitForElement(driver, "#YTSEARCH_IFRAME", 15000);
   await driver.switchTo().frame(iframe);
+  // A condition that throws (e.g. while the iframe is still navigating)
+  // would end driver.wait at once instead of polling on.
+  await driver.wait(
+    () => driver.executeScript("return typeof Utilities !== 'undefined'").catch(() => false),
+    10000,
+    "The extension's search iframe did not load"
+  );
+}
+
+// Ask the content script for the transcript the way the search UI does. This
+// runs the real scraper: the search tests replace Utilities.getSubtitles with
+// a mock, but not the bridge call beneath it.
+async function requestTranscriptFromExtension(driver) {
   try {
-    await driver.wait(
-      () => driver.executeScript("return typeof Utilities !== 'undefined'"),
-      10000,
-      "The extension's search iframe did not load"
-    );
+    await switchToLoadedExtensionIframe(driver);
     await driver.manage().setTimeouts({ script: 60000 });
     return await driver.executeAsyncScript(`
       const done = arguments[arguments.length - 1];
@@ -477,9 +483,10 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
         assert.fail("YouTube watch page failed to hydrate within the wait + reload budget");
       }
 
-      // Open the search UI first: opening it takes seconds, and the scrape
-      // must start while the user's panel is still loading.
-      await ensureSearchIframeOpen(driver);
+      // Load the extension's iframe first, so the scrape starts while the
+      // user's panel is still loading.
+      await switchToLoadedExtensionIframe(driver);
+      await switchToMainPage(driver);
 
       // The extension gives a panel it didn't open 10s to show transcript
       // markup; the delay plus YouTube's own latency must fit inside that.
@@ -517,10 +524,10 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
 });
 
 // The search tests in the first suite use mock subtitles, and its real-scraper
-// tests assert panel handling rather than the scraped text. This suite checks
-// the scraped text and timestamps, on a video whose transcript uses YouTube's
-// modern segment UI (transcript-segment-view-model), which unlike the old UI
-// reliably renders in headless Firefox.
+// tests assert panel handling rather than the scraped cues. This suite checks
+// the cues' text and timestamps. Its video was picked because its transcript
+// used YouTube's modern segment UI (transcript-segment-view-model), which,
+// unlike the old UI, reliably renders in headless Firefox.
 describe("Modern Transcript UI", { timeout: 600000 }, () => {
   let driver;
   let skipReason = null;
@@ -561,12 +568,17 @@ describe("Modern Transcript UI", { timeout: 600000 }, () => {
         assert.fail("YouTube watch page failed to hydrate within the wait + reload budget");
       }
 
+      // Without the button the extension returns no cues at once, which
+      // would look like a broken scraper.
+      await waitForElement(driver, "ytd-video-description-transcript-section-renderer button", 15000);
+
       const stateBefore = await getTranscriptPanelState(driver);
       const result = await requestTranscriptFromExtension(driver);
       assert.ok(!result.error, `Transcript request failed: ${result.error}`);
 
       const { cues } = result;
       assert.ok(cues.length > 0, "The extension should have scraped transcript cues");
+      assert.ok(cues.every((cue) => cue.text?.trim()), "Every cue should have text");
       // The scraper maps a missing timestamp to 0, so a broken timestamp
       // selector shows up as every cue starting at 0.
       assert.ok(
