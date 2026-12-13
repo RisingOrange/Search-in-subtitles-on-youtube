@@ -700,8 +700,8 @@
   // Uses transcript-segment-view-model elements inside macro-markers-panel-item-view-model.
   async function scrapeModernTranscriptUI(transcriptPanel) {
     const cues = [];
-    // The combined panel can spin for a long time before its segments arrive.
-    const segments = await waitForSelector(transcriptPanel, 'transcript-segment-view-model', 12000);
+    // The combined panel can spin for over 15s before its segments arrive.
+    const segments = await waitForSelector(transcriptPanel, 'transcript-segment-view-model', 20000);
 
     if (segments.length === 0) return cues;
 
