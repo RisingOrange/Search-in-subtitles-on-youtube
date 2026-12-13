@@ -10,7 +10,6 @@ const {
   waitForVisible,
   revealPlayerControls,
   ensureSearchIframeOpen,
-  switchToExtensionIframe,
   switchToMainPage,
   saveDiagnostics,
   searchInIframe,
@@ -19,64 +18,57 @@ const {
   openVideoMenu,
 } = require("./helpers");
 
-// Click the description's transcript button and tag the panel it opens
-// with data-e2e-transcript-panel.
-async function openTranscriptPanelFromPage(driver) {
+async function getTranscriptPanelState(driver) {
   return driver.executeScript(`
-    return new Promise(async (resolve) => {
-      try {
-        const btn = document.querySelector('ytd-video-description-transcript-section-renderer button');
-        if (!btn) {
-          resolve({ ok: false, error: 'no transcript button (description may not be expanded)' });
-          return;
-        }
+    const expandedPanels = [...document.querySelectorAll('ytd-engagement-panel-section-list-renderer')]
+      .filter((panel) => panel.getAttribute('visibility') === 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED');
 
-        btn.scrollIntoView({ block: 'center' });
-        await new Promise((r) => setTimeout(r, 500));
+    // The extension hides panels it scrapes with opacity 0, so only count
+    // a transcript panel the user can see.
+    const transcriptPanels = expandedPanels.filter((panel) => panel.style.opacity !== '0').filter((panel) =>
+      panel.hasAttribute('data-e2e-transcript-panel')
+      || panel.querySelector('transcript-segment-view-model, ytd-transcript-segment-renderer')
+      || panel.querySelector('ytd-transcript-search-panel-renderer, ytd-transcript-renderer')
+      || panel.getAttribute('target-id') === 'PAmodern_transcript_view'
+      || panel.getAttribute('target-id') === 'engagement-panel-searchable-transcript'
+    );
 
-        const isExpanded = (panel) =>
-          panel.getAttribute('visibility') === 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED';
-        const expandedBefore = new Set(
-          [...document.querySelectorAll('ytd-engagement-panel-section-list-renderer')].filter(isExpanded)
-        );
-
-        btn.click();
-
-        const start = Date.now();
-        while (Date.now() - start < 15000) {
-          const expandedPanels = [...document.querySelectorAll('ytd-engagement-panel-section-list-renderer')]
-            .filter(isExpanded);
-
-          // YouTube's combined "In this video" panel has no target-id and
-          // shows only a spinner until its segments load, so recognise it as
-          // the panel our click expanded.
-          const openedPanel = expandedPanels.find((panel) => !expandedBefore.has(panel));
-          const transcriptPanel = openedPanel || expandedPanels.find((panel) =>
-            panel.querySelector('transcript-segment-view-model, ytd-transcript-segment-renderer')
-            || panel.querySelector('ytd-transcript-search-panel-renderer, ytd-transcript-renderer')
-            || panel.getAttribute('target-id') === 'PAmodern_transcript_view'
-            || panel.getAttribute('target-id') === 'engagement-panel-searchable-transcript'
-          );
-
-          if (transcriptPanel) {
-            transcriptPanel.setAttribute('data-e2e-transcript-panel', '');
-            resolve({ ok: true });
-            return;
-          }
-
-          await new Promise((r) => setTimeout(r, 250));
-        }
-
-        const allPanels = [...document.querySelectorAll('ytd-engagement-panel-section-list-renderer')].map((panel) => ({
-          id: panel.getAttribute('target-id'),
-          vis: panel.getAttribute('visibility'),
-        }));
-        resolve({ ok: false, error: 'transcript panel did not open. Panels: ' + JSON.stringify(allPanels) });
-      } catch (error) {
-        resolve({ ok: false, error: error.message });
-      }
-    });
+    return {
+      expandedPanelCount: expandedPanels.length,
+      transcriptPanelCount: transcriptPanels.length,
+      transcriptPanelSummaries: transcriptPanels.map((panel) => ({
+        targetId: panel.getAttribute('target-id'),
+        textSample: (panel.innerText || '').trim().slice(0, 120),
+      })),
+    };
   `);
+}
+
+// Ask the content script for the transcript the way the search UI does. The
+// content script only answers messages from the extension's iframe, which
+// exists (hidden) once the player controls render, before anyone opens the
+// search UI. This runs the real scraper: the search tests replace
+// Utilities.getSubtitles with a mock, but not the bridge call beneath it.
+async function requestTranscriptFromExtension(driver) {
+  const iframe = await waitForElement(driver, "#YTSEARCH_IFRAME", 15000);
+  await driver.switchTo().frame(iframe);
+  try {
+    await driver.wait(
+      () => driver.executeScript("return typeof Utilities !== 'undefined'"),
+      10000,
+      "The extension's search iframe did not load"
+    );
+    await driver.manage().setTimeouts({ script: 60000 });
+    return await driver.executeAsyncScript(`
+      const done = arguments[arguments.length - 1];
+      Utilities._bridgeCall("YT.GET_PLAYER_CAPTIONS", {}, Utilities.SUBTITLES_TIMEOUT_MS).then(
+        (data) => done({ cues: data.transcriptCues || [] }),
+        (error) => done({ error: String(error) })
+      );
+    `);
+  } finally {
+    await switchToMainPage(driver);
+  }
 }
 
 describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
@@ -89,29 +81,63 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
     }
   }
 
-  async function getTranscriptPanelState() {
+  // Click the description's transcript button and tag the panel it opens
+  // with data-e2e-transcript-panel.
+  async function openTranscriptPanelFromPage() {
     return driver.executeScript(`
-      const expandedPanels = [...document.querySelectorAll('ytd-engagement-panel-section-list-renderer')]
-        .filter((panel) => panel.getAttribute('visibility') === 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED');
+      return new Promise(async (resolve) => {
+        try {
+          const btn = document.querySelector('ytd-video-description-transcript-section-renderer button');
+          if (!btn) {
+            resolve({ ok: false, error: 'no transcript button' });
+            return;
+          }
 
-      // The extension hides panels it scrapes with opacity 0, so only count
-      // a transcript panel the user can see.
-      const transcriptPanels = expandedPanels.filter((panel) => panel.style.opacity !== '0').filter((panel) =>
-        panel.hasAttribute('data-e2e-transcript-panel')
-        || panel.querySelector('transcript-segment-view-model, ytd-transcript-segment-renderer')
-        || panel.querySelector('ytd-transcript-search-panel-renderer, ytd-transcript-renderer')
-        || panel.getAttribute('target-id') === 'PAmodern_transcript_view'
-        || panel.getAttribute('target-id') === 'engagement-panel-searchable-transcript'
-      );
+          btn.scrollIntoView({ block: 'center' });
+          await new Promise((r) => setTimeout(r, 500));
 
-      return {
-        expandedPanelCount: expandedPanels.length,
-        transcriptPanelCount: transcriptPanels.length,
-        transcriptPanelSummaries: transcriptPanels.map((panel) => ({
-          targetId: panel.getAttribute('target-id'),
-          textSample: (panel.innerText || '').trim().slice(0, 120),
-        })),
-      };
+          const isExpanded = (panel) =>
+            panel.getAttribute('visibility') === 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED';
+          const expandedBefore = new Set(
+            [...document.querySelectorAll('ytd-engagement-panel-section-list-renderer')].filter(isExpanded)
+          );
+
+          btn.click();
+
+          const start = Date.now();
+          while (Date.now() - start < 15000) {
+            const expandedPanels = [...document.querySelectorAll('ytd-engagement-panel-section-list-renderer')]
+              .filter(isExpanded);
+
+            // YouTube's combined "In this video" panel has no target-id and
+            // shows only a spinner until its segments load, so recognise it as
+            // the panel our click expanded.
+            const openedPanel = expandedPanels.find((panel) => !expandedBefore.has(panel));
+            const transcriptPanel = openedPanel || expandedPanels.find((panel) =>
+              panel.querySelector('transcript-segment-view-model, ytd-transcript-segment-renderer')
+              || panel.querySelector('ytd-transcript-search-panel-renderer, ytd-transcript-renderer')
+              || panel.getAttribute('target-id') === 'PAmodern_transcript_view'
+              || panel.getAttribute('target-id') === 'engagement-panel-searchable-transcript'
+            );
+
+            if (transcriptPanel) {
+              transcriptPanel.setAttribute('data-e2e-transcript-panel', '');
+              resolve({ ok: true });
+              return;
+            }
+
+            await new Promise((r) => setTimeout(r, 250));
+          }
+
+          const allPanels = [...document.querySelectorAll('ytd-engagement-panel-section-list-renderer')].map((panel) => ({
+            id: panel.getAttribute('target-id'),
+            vis: panel.getAttribute('visibility'),
+          }));
+          resolve({ ok: false, error: 'transcript panel did not open. Panels: ' + JSON.stringify(allPanels) });
+        } catch (error) {
+          resolve({ ok: false, error: error.message });
+        }
+      });
     `);
   }
 
@@ -132,25 +158,6 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
         return originalFetch.call(window, input, init);
       };
     `, delayMs);
-  }
-
-  // Ask the content script for the transcript the way the search UI does.
-  // This goes through the real scraper: the search tests replace
-  // Utilities.getSubtitles with a mock, but not the bridge call beneath it.
-  async function requestTranscriptFromExtension() {
-    await switchToExtensionIframe(driver);
-    try {
-      await driver.manage().setTimeouts({ script: 60000 });
-      return await driver.executeAsyncScript(`
-        const done = arguments[arguments.length - 1];
-        Utilities._bridgeCall("YT.GET_PLAYER_CAPTIONS", {}, Utilities.SUBTITLES_TIMEOUT_MS).then(
-          (data) => done({ cueCount: (data.transcriptCues || []).length }),
-          (error) => done({ error: String(error) })
-        );
-      `);
-    } finally {
-      await switchToMainPage(driver);
-    }
   }
 
   before(async () => {
@@ -202,7 +209,7 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
     try {
       await switchToMainPage(driver);
       await driver.sleep(3000);
-      const transcriptState = await getTranscriptPanelState();
+      const transcriptState = await getTranscriptPanelState(driver);
 
       assert.strictEqual(
         transcriptState.transcriptPanelCount,
@@ -267,7 +274,7 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
       }
       await driver.sleep(1500);
 
-      const transcriptState = await getTranscriptPanelState();
+      const transcriptState = await getTranscriptPanelState(driver);
 
       assert.strictEqual(
         transcriptState.transcriptPanelCount,
@@ -417,7 +424,7 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
         assert.fail("YouTube watch page failed to hydrate within the wait + reload budget");
       }
 
-      const stateBefore = await getTranscriptPanelState();
+      const stateBefore = await getTranscriptPanelState(driver);
       await delayTranscriptPanelRequests(null);
       await driver.executeScript(`
         const expandedPanels = () => [...document.querySelectorAll('ytd-engagement-panel-section-list-renderer')]
@@ -431,9 +438,9 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
           subtree: true, childList: true, attributes: true, attributeFilter: ['visibility'],
         });
       `);
-      const result = await requestTranscriptFromExtension();
+      const result = await requestTranscriptFromExtension(driver);
       assert.ok(!result.error, `Transcript request failed: ${result.error}`);
-      assert.strictEqual(result.cueCount, 0, "No cues expected while the transcript request is stalled");
+      assert.strictEqual(result.cues.length, 0, "No cues expected while the transcript request is stalled");
 
       const [stalledRequests, panelExpanded] = await driver.executeScript(`
         window.__e2ePanelObserver.disconnect();
@@ -442,7 +449,7 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
       assert.ok(stalledRequests > 0, "The extension should have requested the transcript panel");
       assert.ok(panelExpanded, "The extension should have expanded a panel");
 
-      const stateAfter = await getTranscriptPanelState();
+      const stateAfter = await getTranscriptPanelState(driver);
       assert.strictEqual(
         stateAfter.expandedPanelCount,
         stateBefore.expandedPanelCount,
@@ -477,7 +484,7 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
       // The extension gives a panel it didn't open 10s to show transcript
       // markup; the delay plus YouTube's own latency must fit inside that.
       await delayTranscriptPanelRequests(4000);
-      const openResult = await openTranscriptPanelFromPage(driver);
+      const openResult = await openTranscriptPanelFromPage();
       assert.ok(openResult.ok, `Failed to open transcript panel: ${openResult.error}`);
 
       // Otherwise the extension would just find a loaded transcript panel,
@@ -492,11 +499,11 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
       assert.ok(delayedRequests > 0, "Opening the panel should have requested its contents");
       assert.ok(stillLoading, "The panel should still be loading when the extension scrapes it");
 
-      const result = await requestTranscriptFromExtension();
+      const result = await requestTranscriptFromExtension(driver);
       assert.ok(!result.error, `Transcript request failed: ${result.error}`);
-      assert.ok(result.cueCount > 0, `Expected transcript cues once the panel loads, got: ${JSON.stringify(result)}`);
+      assert.ok(result.cues.length > 0, `Expected transcript cues once the panel loads, got ${result.cues.length}`);
 
-      const stateAfter = await getTranscriptPanelState();
+      const stateAfter = await getTranscriptPanelState(driver);
       assert.strictEqual(
         stateAfter.transcriptPanelCount,
         1,
@@ -509,18 +516,11 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
   });
 });
 
-// YouTube has two transcript segment UIs:
-// - Old: ytd-transcript-segment-renderer elements in the legacy transcript panel
-// - Modern: transcript-segment-view-model elements, sometimes wrapped in
-//   PAmodern_transcript_view and sometimes in an expanded panel with no target-id
-//
-// The search tests in the first suite use mock subtitles. Only its last two tests run the
-// extension's real scraper, and they assert panel handling rather than the scraped text.
-//
-// This suite tests real DOM scraping against the modern transcript panel, which (unlike the
-// old panel) reliably renders content in headless Firefox. It verifies the extension's
-// selectors (.ytwTranscriptSegmentViewModelTimestamp plus YouTube's attributed-string
-// text spans) can extract timestamps and text from the actual YouTube DOM.
+// The search tests in the first suite use mock subtitles, and its real-scraper
+// tests assert panel handling rather than the scraped text. This suite checks
+// the scraped text and timestamps, on a video whose transcript uses YouTube's
+// modern segment UI (transcript-segment-view-model), which unlike the old UI
+// reliably renders in headless Firefox.
 describe("Modern Transcript UI", { timeout: 600000 }, () => {
   let driver;
   let skipReason = null;
@@ -550,19 +550,9 @@ describe("Modern Transcript UI", { timeout: 600000 }, () => {
     }
   });
 
-  // This test exercises the actual transcript DOM scraping (no mocks) by:
-  // 1. Expanding the video description
-  // 2. Clicking "Show transcript" to open the panel
-  // 3. Verifying transcript-segment-view-model elements render with timestamps + text
-  // 4. Scraping using the same CSS selectors the extension uses
-  //
-  // Asserts that the modern transcript segment UI is used, regardless of the
-  // specific wrapper panel target-id that YouTube serves for that video.
-  it("should scrape transcript cues from the modern transcript panel", async (t) => {
+  it("should scrape transcript cues with timestamps", async (t) => {
     skipIfBotBlocked(t);
     try {
-      await driver.sleep(2000);
-
       // The transcript button lives in the video description, which needs
       // the watch page hydrated. Hydration reliably completes within ~23s
       // (we wait 60s + a reload), so a miss here is worth failing on.
@@ -571,130 +561,28 @@ describe("Modern Transcript UI", { timeout: 600000 }, () => {
         assert.fail("YouTube watch page failed to hydrate within the wait + reload budget");
       }
 
-      // Scroll down and expand description to reveal the "Show transcript" button
-      await driver.executeScript(`
-        const desc = document.querySelector('#description-inline-expander, #meta #description');
-        if (desc) desc.scrollIntoView({ block: 'center' });
-      `);
-      await driver.sleep(1000);
+      const stateBefore = await getTranscriptPanelState(driver);
+      const result = await requestTranscriptFromExtension(driver);
+      assert.ok(!result.error, `Transcript request failed: ${result.error}`);
 
-      // Click the expand trigger — YouTube uses different elements across layouts
-      await driver.executeScript(`
-        // Try the tp-yt-paper-button#expand first, then the #snippet area as a click target
-        const expandBtn = document.querySelector('tp-yt-paper-button#expand')
-          || document.querySelector('#description-inline-expander #expand')
-          || document.querySelector('#snippet');
-        if (expandBtn) expandBtn.click();
-      `);
-      await driver.sleep(1500);
-
-      const openResult = await openTranscriptPanelFromPage(driver);
-      assert.ok(openResult.ok, `Failed to open transcript panel: ${openResult.error}`);
-
-      // The waits below come close to WebDriver's 30s default script timeout.
-      await driver.manage().setTimeouts({ script: 60000 });
-      const result = await driver.executeScript(`
-        return new Promise(async (resolve) => {
-          try {
-            const panel = document.querySelector('[data-e2e-transcript-panel]');
-            if (!panel) { resolve({ error: 'the tagged transcript panel is gone' }); return; }
-            const getElementText = (el) => (el?.innerText || el?.textContent || '').trim();
-            const getModernSegmentText = (seg) => {
-              const txtEl = seg.querySelector(
-                'span.yt-core-attributed-string, span.ytAttributedStringHost, span[role="text"]'
-              );
-              const directText = getElementText(txtEl);
-              if (directText) return directText;
-
-              const lines = getElementText(seg).split(/[\\n\\r]+/).map(line => line.trim()).filter(Boolean);
-              if (lines.length === 0) return '';
-
-              const textLines = lines.filter((line, index) => {
-                if (index === 0 && /^\\d+:\\d+(?::\\d+)?$/.test(line)) return false;
-                if (/^\\d+\\s+(?:second|seconds|minute|minutes|hour|hours)$/.test(line)) return false;
-                return true;
-              });
-
-              return textLines.join(' ').trim();
-            };
-
-            // A loading panel carries no other markup, so the segments that
-            // render decide the panel type. This test guards the selectors,
-            // so it waits longer than the extension for a slow load.
-            const SEGMENT_WAIT_MS = 20000;
-            let segments = [];
-            let panelType = null;
-            const start = Date.now();
-            while (Date.now() - start < SEGMENT_WAIT_MS) {
-              segments = panel.querySelectorAll('transcript-segment-view-model');
-              if (segments.length > 0) { panelType = 'modern'; break; }
-              segments = panel.querySelectorAll('ytd-transcript-segment-renderer');
-              if (segments.length > 0) { panelType = 'old'; break; }
-              await new Promise(r => setTimeout(r, 300));
-            }
-
-            if (!panelType) {
-              resolve({
-                error: 'no transcript segments rendered within ' + SEGMENT_WAIT_MS / 1000 + 's in panel '
-                  + (panel.getAttribute('target-id') ?? '(no target-id)'),
-              });
-              return;
-            }
-
-            // Wait for text to hydrate (same as production code)
-            const textSelector = panelType === 'modern'
-              ? 'span.yt-core-attributed-string, span.ytAttributedStringHost, span[role="text"]'
-              : '.segment-text, [class*="text"], yt-formatted-string';
-            const hydrateStart = Date.now();
-            while (Date.now() - hydrateStart < 5000) {
-              const text = panelType === 'modern'
-                ? getModernSegmentText(segments[0])
-                : getElementText(segments[0].querySelector(textSelector));
-              if (text) break;
-              await new Promise(r => setTimeout(r, 200));
-            }
-
-            // Scrape using the same selectors as the extension
-            const cues = [];
-            if (panelType === 'modern') {
-              for (const seg of segments) {
-                const tsEl = seg.querySelector('.ytwTranscriptSegmentViewModelTimestamp');
-                const timeText = getElementText(tsEl);
-                const text = getModernSegmentText(seg);
-                if (text) cues.push({ time: timeText, text: text.substring(0, 80) });
-              }
-            } else {
-              for (const seg of segments) {
-                const tsEl = seg.querySelector('.segment-timestamp, [class*="timestamp"]');
-                const txtEl = seg.querySelector('.segment-text, [class*="text"], yt-formatted-string');
-                const timeText = tsEl ? tsEl.innerText.trim() : '';
-                const text = txtEl ? txtEl.innerText.trim() : '';
-                if (text) cues.push({ time: timeText, text: text.substring(0, 80) });
-              }
-            }
-
-            // Close the panel
-            const closeBtn = panel.querySelector('#visibility-button button');
-            if (closeBtn) closeBtn.click();
-
-            resolve({ panelType, count: cues.length, first: cues[0] || null, last: cues[cues.length - 1] || null });
-          } catch (e) {
-            resolve({ error: e.message });
-          }
-        });
-      `);
-
-      assert.ok(!result.error, `Scraping failed: ${result.error}`);
-      assert.strictEqual(
-        result.panelType, "modern",
-        `Expected modern transcript segments but got "${result.panelType}" — YouTube may have changed which UI this video uses`
-      );
-      assert.ok(result.count > 0, `Should have scraped cues, got ${result.count}`);
-      assert.ok(result.first.time, `First cue should have a timestamp, got: "${result.first.time}"`);
-      assert.ok(result.first.text.length > 0, "First cue should have non-empty text");
+      const { cues } = result;
+      assert.ok(cues.length > 0, "The extension should have scraped transcript cues");
+      // The scraper maps a missing timestamp to 0, so a broken timestamp
+      // selector shows up as every cue starting at 0.
       assert.ok(
-        /^\d+:\d+/.test(result.first.time),
-        `Timestamp should match M:SS or H:MM:SS format, got: "${result.first.time}"`
+        cues.some((cue) => cue.startMs > 0),
+        `Cues should carry timestamps, got: ${JSON.stringify(cues.slice(0, 3))}`
+      );
+      assert.ok(
+        cues.every((cue, i) => i === 0 || cue.startMs >= cues[i - 1].startMs),
+        "Cue start times should not decrease"
+      );
+
+      const stateAfter = await getTranscriptPanelState(driver);
+      assert.strictEqual(
+        stateAfter.expandedPanelCount,
+        stateBefore.expandedPanelCount,
+        `The panel the extension opened should be closed again, before: ${JSON.stringify(stateBefore)}, after: ${JSON.stringify(stateAfter)}`
       );
     } catch (e) {
       await saveDiagnostics(driver, "11-modern-transcript-scrape");
