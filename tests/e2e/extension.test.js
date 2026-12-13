@@ -27,7 +27,7 @@ async function openTranscriptPanelFromPage(driver) {
       try {
         const btn = document.querySelector('ytd-video-description-transcript-section-renderer button');
         if (!btn) {
-          resolve({ ok: false, error: 'no transcript button' });
+          resolve({ ok: false, error: 'no transcript button (description may not be expanded)' });
           return;
         }
 
@@ -48,8 +48,8 @@ async function openTranscriptPanelFromPage(driver) {
             .filter(isExpanded);
 
           // YouTube's combined "In this video" panel has no target-id and
-          // shows only a spinner until its segments load (sometimes for
-          // over 15s), so recognise it as the panel our click expanded.
+          // shows only a spinner until its segments load, so recognise it as
+          // the panel our click expanded.
           const openedPanel = expandedPanels.find((panel) => !expandedBefore.has(panel));
           const transcriptPanel = openedPanel || expandedPanels.find((panel) =>
             panel.querySelector('transcript-segment-view-model, ytd-transcript-segment-renderer')
@@ -60,12 +60,7 @@ async function openTranscriptPanelFromPage(driver) {
 
           if (transcriptPanel) {
             transcriptPanel.setAttribute('data-e2e-transcript-panel', '');
-            resolve({
-              ok: true,
-              targetId: transcriptPanel.getAttribute('target-id'),
-              expandedPanelCount: expandedPanels.length,
-              beforeExpanded: expandedBefore.size,
-            });
+            resolve({ ok: true });
             return;
           }
 
@@ -602,6 +597,7 @@ describe("Modern Transcript UI", { timeout: 600000 }, () => {
         return new Promise(async (resolve) => {
           try {
             const panel = document.querySelector('[data-e2e-transcript-panel]');
+            if (!panel) { resolve({ error: 'the tagged transcript panel is gone' }); return; }
             const getElementText = (el) => (el?.innerText || el?.textContent || '').trim();
             const getModernSegmentText = (seg) => {
               const txtEl = seg.querySelector(
