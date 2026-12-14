@@ -890,15 +890,13 @@
   }
 
   // Overlapping callers (the search UI and "Copy transcript") share one
-  // scrape. A second scrape would click the transcript button again, and the
-  // first one's cleanup would close the panel under it.
-  let pendingScrape = null; // { videoId, promise }
+  // scrape. A second scrape could click the transcript button again, and the
+  // first one's cleanup could close the panel under it.
+  let pendingScrape = null;
 
-  // Main function to get player captions
   async function getPlayerCaptions() {
     const videoId = helpers.getVideoId();
 
-    // Return cached result if available
     if (copyTranscript.hasCachedTranscript(videoId)) {
       return { captions: [], transcriptCues: state.TRANSCRIPT_CACHE.cues };
     }
@@ -931,6 +929,9 @@
       state.CURRENT_VIDEO_ID = newVideoId;
       state.TRANSCRIPT_STATE = "idle";
       state.TRANSCRIPT_CACHE = null;
+      // A scrape still running for the previous visit to a video would
+      // return what that page showed, so a return visit starts its own.
+      pendingScrape = null;
     }
     copyTranscript.cleanup();
 
