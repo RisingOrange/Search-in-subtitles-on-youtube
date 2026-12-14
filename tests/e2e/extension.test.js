@@ -43,6 +43,14 @@ async function getTranscriptPanelState(driver) {
   `);
 }
 
+function assertExtensionPanelClosed(stateBefore, stateAfter) {
+  assert.strictEqual(
+    stateAfter.expandedPanelCount,
+    stateBefore.expandedPanelCount,
+    `The panel the extension opened should be closed again, before: ${JSON.stringify(stateBefore)}, after: ${JSON.stringify(stateAfter)}`
+  );
+}
+
 // The content script only answers messages from the extension's iframe,
 // which exists (hidden) once the player controls render, before anyone opens
 // the search UI. Leaves the driver switched into the iframe.
@@ -58,23 +66,65 @@ async function switchToLoadedExtensionIframe(driver) {
   );
 }
 
-// Ask the content script for the transcript the way the search UI does. This
-// runs the real scraper: the search tests replace Utilities.getSubtitles with
-// a mock, but not the bridge call beneath it.
-async function requestTranscriptFromExtension(driver) {
+// Ask the content script for the transcript the way the search UI does, with
+// `count` requests sent `intervalMs` apart. This runs the real scraper: the
+// search tests replace Utilities.getSubtitles with a mock, but not the bridge
+// call beneath it.
+async function requestTranscriptsFromExtension(driver, count, intervalMs = 0) {
   try {
     await switchToLoadedExtensionIframe(driver);
     await driver.manage().setTimeouts({ script: 60000 });
     return await driver.executeAsyncScript(`
-      const done = arguments[arguments.length - 1];
-      Utilities._bridgeCall("YT.GET_PLAYER_CAPTIONS", {}, Utilities.SUBTITLES_TIMEOUT_MS).then(
-        (data) => done({ cues: data.transcriptCues || [] }),
-        (error) => done({ error: String(error) })
-      );
-    `);
+      const [count, intervalMs, done] = arguments;
+      const request = (_, i) => new Promise((r) => setTimeout(r, i * intervalMs))
+        .then(() => Utilities._bridgeCall("YT.GET_PLAYER_CAPTIONS", {}, Utilities.SUBTITLES_TIMEOUT_MS))
+        .then(
+          (data) => ({ cues: data.transcriptCues || [] }),
+          (error) => ({ error: String(error) })
+        );
+      Promise.all(Array.from({ length: count }, request)).then(done);
+    `, count, intervalMs);
   } finally {
     await switchToMainPage(driver);
   }
+}
+
+async function requestTranscriptFromExtension(driver) {
+  const [result] = await requestTranscriptsFromExtension(driver, 1);
+  return result;
+}
+
+// Returns false when it skipped the test.
+async function reloadVideo(driver, t, url, skeletonDiagnosticsLabel) {
+  await openYouTubeVideo(driver, url);
+  if (driver._botChallengeDetected || driver._navigationTimedOut) {
+    t.skip("YouTube blocked or timed out reloading the video — not an extension bug");
+    return false;
+  }
+  if (!(await ensureWatchPageHydrated(driver))) {
+    await saveDiagnostics(driver, skeletonDiagnosticsLabel);
+    assert.fail("YouTube watch page failed to hydrate within the wait + reload budget");
+  }
+  return true;
+}
+
+// Delay (or, with null, stall) the page's fetch of the transcript panel
+// contents, to reproduce YouTube's occasionally slow transcript loading.
+// Install at most once per page load.
+async function delayTranscriptPanelRequests(driver, delayMs) {
+  await driver.executeScript(`
+    const delayMs = arguments[0];
+    const originalFetch = window.fetch;
+    window.__e2eTranscriptPanelRequests = 0;
+    window.fetch = function (input, init) {
+      if (String((input && input.url) || input).includes('/youtubei/v1/get_panel')) {
+        window.__e2eTranscriptPanelRequests++;
+        if (delayMs === null) return new Promise(() => {});
+        return new Promise((r) => setTimeout(r, delayMs)).then(() => originalFetch.call(window, input, init));
+      }
+      return originalFetch.call(window, input, init);
+    };
+  `, delayMs);
 }
 
 describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
@@ -147,25 +197,6 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
         }
       });
     `);
-  }
-
-  // Delay (or, with null, stall) the page's fetch of the transcript panel
-  // contents, to reproduce YouTube's occasionally slow transcript loading.
-  // Install at most once per page load.
-  async function delayTranscriptPanelRequests(delayMs) {
-    await driver.executeScript(`
-      const delayMs = arguments[0];
-      const originalFetch = window.fetch;
-      window.__e2eTranscriptPanelRequests = 0;
-      window.fetch = function (input, init) {
-        if (String((input && input.url) || input).includes('/youtubei/v1/get_panel')) {
-          window.__e2eTranscriptPanelRequests++;
-          if (delayMs === null) return new Promise(() => {});
-          return new Promise((r) => setTimeout(r, delayMs)).then(() => originalFetch.call(window, input, init));
-        }
-        return originalFetch.call(window, input, init);
-      };
-    `, delayMs);
   }
 
   before(async () => {
@@ -433,7 +464,7 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
       }
 
       const stateBefore = await getTranscriptPanelState(driver);
-      await delayTranscriptPanelRequests(null);
+      await delayTranscriptPanelRequests(driver, null);
       await driver.executeScript(`
         const expandedPanels = () => [...document.querySelectorAll('ytd-engagement-panel-section-list-renderer')]
           .filter((panel) => panel.getAttribute('visibility') === 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED');
@@ -457,12 +488,7 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
       assert.ok(stalledRequests > 0, "The extension should have requested the transcript panel");
       assert.ok(panelExpanded, "The extension should have expanded a panel");
 
-      const stateAfter = await getTranscriptPanelState(driver);
-      assert.strictEqual(
-        stateAfter.expandedPanelCount,
-        stateBefore.expandedPanelCount,
-        `The panel the extension opened should be closed again, before: ${JSON.stringify(stateBefore)}, after: ${JSON.stringify(stateAfter)}`
-      );
+      assertExtensionPanelClosed(stateBefore, await getTranscriptPanelState(driver));
     } catch (e) {
       await saveDiagnostics(driver, "06-close-stalled-transcript-panel");
       throw e;
@@ -474,16 +500,7 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
     try {
       await switchToMainPage(driver);
       // Reload to drop the previous test's stalled request and fetch wrapper.
-      await openYouTubeVideo(driver, TEST_VIDEO.url);
-      if (driver._botChallengeDetected || driver._navigationTimedOut) {
-        t.skip("YouTube blocked or timed out reloading the video — not an extension bug");
-        return;
-      }
-
-      if (!(await ensureWatchPageHydrated(driver))) {
-        await saveDiagnostics(driver, "07-skeleton-page");
-        assert.fail("YouTube watch page failed to hydrate within the wait + reload budget");
-      }
+      if (!(await reloadVideo(driver, t, TEST_VIDEO.url, "07-skeleton-page"))) return;
 
       // Load the extension's iframe first, so the scrape starts while the
       // user's panel is still loading.
@@ -495,7 +512,7 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
 
       // The extension gives a panel it didn't open 10s to show transcript
       // markup; the delay plus YouTube's own latency must fit inside that.
-      await delayTranscriptPanelRequests(4000);
+      await delayTranscriptPanelRequests(driver, 4000);
       const openResult = await openTranscriptPanelFromPage();
       assert.ok(openResult.ok, `Failed to open transcript panel: ${openResult.error}`);
 
@@ -530,7 +547,8 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
 
 // The search tests in the first suite use mock subtitles, and its real-scraper
 // tests assert panel handling rather than the scraped cues. This suite checks
-// the cues' text and timestamps, on a video whose transcript renders reliably
+// the cues' text and timestamps and holds the tests that need YouTube's
+// combined "In this video" panel, on a video whose transcript renders reliably
 // in headless Firefox (YouTube serves it the modern segment UI,
 // transcript-segment-view-model, rather than the old one).
 describe("Modern Transcript UI", { timeout: 600000 }, () => {
@@ -595,14 +613,51 @@ describe("Modern Transcript UI", { timeout: 600000 }, () => {
         "Cue start times should not decrease"
       );
 
-      const stateAfter = await getTranscriptPanelState(driver);
-      assert.strictEqual(
-        stateAfter.expandedPanelCount,
-        stateBefore.expandedPanelCount,
-        `The panel the extension opened should be closed again, before: ${JSON.stringify(stateBefore)}, after: ${JSON.stringify(stateAfter)}`
-      );
+      assertExtensionPanelClosed(stateBefore, await getTranscriptPanelState(driver));
     } catch (e) {
       await saveDiagnostics(driver, "11-modern-transcript-scrape");
+      throw e;
+    }
+  });
+
+  // A second scrape only goes wrong on a panel it can't recognise while it
+  // loads, such as the combined "In this video" panel this video opens.
+  it("should share one scrape between overlapping transcript requests", async (t) => {
+    skipIfBotBlocked(t);
+    try {
+      await switchToMainPage(driver);
+      // Reload to drop the transcript the previous test cached.
+      if (!(await reloadVideo(driver, t, TEST_VIDEO_MODERN_UI.url, "12-skeleton-page"))) return;
+      await waitForElement(driver, "ytd-video-description-transcript-section-renderer button", 15000);
+
+      const stateBefore = await getTranscriptPanelState(driver);
+      // Keeps the panel spinner-only when the second request arrives, as when
+      // "Copy transcript" is clicked while a search is still loading.
+      await delayTranscriptPanelRequests(driver, 4000);
+      await driver.executeScript(`
+        window.__e2eTranscriptButtonClicks = 0;
+        document.addEventListener('click', (event) => {
+          if (event.target.closest?.('ytd-video-description-transcript-section-renderer button')) {
+            window.__e2eTranscriptButtonClicks++;
+          }
+        }, true);
+      `);
+
+      const results = await requestTranscriptsFromExtension(driver, 2, 1000);
+      for (const result of results) {
+        assert.ok(!result.error, `Transcript request failed: ${result.error}`);
+        assert.ok(result.cues.length > 0, `Each request should get the transcript, got: ${results.map((r) => r.cues?.length)}`);
+      }
+
+      const [delayedRequests, clicks] = await driver.executeScript(
+        "return [window.__e2eTranscriptPanelRequests, window.__e2eTranscriptButtonClicks]"
+      );
+      assert.ok(delayedRequests > 0, "Opening the panel should have requested its contents");
+      assert.strictEqual(clicks, 1, "Overlapping requests should click the transcript button once");
+
+      assertExtensionPanelClosed(stateBefore, await getTranscriptPanelState(driver));
+    } catch (e) {
+      await saveDiagnostics(driver, "12-overlapping-transcript-requests");
       throw e;
     }
   });

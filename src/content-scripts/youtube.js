@@ -306,7 +306,13 @@
 
       try {
         const result = await getPlayerCaptions();
-        const cues = result.transcriptCues || [];
+        // The scrape was dropped on a video change. A fresh scrape may have set
+        // the state since, so only clear the "loading" this handler sets.
+        if (result.transcriptCues === null) {
+          if (state.TRANSCRIPT_STATE === "loading") state.TRANSCRIPT_STATE = "idle";
+          return;
+        }
+        const cues = result.transcriptCues;
 
         if (helpers.getVideoId() !== videoId) {
           state.TRANSCRIPT_STATE = "idle";
@@ -320,8 +326,6 @@
           return;
         }
 
-        state.TRANSCRIPT_CACHE = { videoId, cues };
-        state.TRANSCRIPT_STATE = "ready";
         await this.copyAndShowFeedback(cues, labelEl);
       } catch (e) {
         if (helpers.getVideoId() !== videoId) {
@@ -889,24 +893,40 @@
     }
   }
 
-  // Main function to get player captions
+  // Overlapping callers (the search UI and "Copy transcript") share one
+  // scrape. A second scrape could click the transcript button again, and the
+  // first one's cleanup could close the panel under it. A scrape dropped on
+  // a video change keeps running, so it can still overlap the next one.
+  let pendingScrape = null;
+
   async function getPlayerCaptions() {
     const videoId = helpers.getVideoId();
 
-    // Return cached result if available
     if (copyTranscript.hasCachedTranscript(videoId)) {
       return { captions: [], transcriptCues: state.TRANSCRIPT_CACHE.cues };
     }
 
-    // Scrape from transcript panel DOM (content script can do this directly)
-    const transcriptCues = await scrapeTranscriptFromDOM();
-
-    if (transcriptCues.length === 0) {
-      console.warn('[YT-Search] No transcript found. The video may not have captions.');
-    } else {
-      cacheTranscript(videoId, transcriptCues);
+    if (pendingScrape?.videoId !== videoId) {
+      const promise = scrapeTranscriptFromDOM()
+        .then((cues) => {
+          // setup() drops the scrape on a video change; one that outlives a
+          // visit to another video may have read that video's panel. Its
+          // callers get null rather than cues.
+          if (pendingScrape?.promise !== promise) return null;
+          if (cues.length === 0) {
+            console.warn('[YT-Search] No transcript found. The video may not have captions.');
+          } else {
+            cacheTranscript(videoId, cues);
+          }
+          return cues;
+        })
+        .finally(() => {
+          if (pendingScrape?.promise === promise) pendingScrape = null;
+        });
+      pendingScrape = { videoId, promise };
     }
 
+    const transcriptCues = await pendingScrape.promise;
     return { captions: [], transcriptCues };
   }
 
@@ -918,6 +938,9 @@
       state.CURRENT_VIDEO_ID = newVideoId;
       state.TRANSCRIPT_STATE = "idle";
       state.TRANSCRIPT_CACHE = null;
+      // A scrape still running for the previous visit to a video would
+      // return what that page showed, so a return visit starts its own.
+      pendingScrape = null;
     }
     copyTranscript.cleanup();
 
