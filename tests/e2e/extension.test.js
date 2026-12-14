@@ -495,6 +495,60 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
     }
   });
 
+  // YouTube serves some page loads a transcript button that opens the
+  // standalone PAmodern_transcript_view panel instead of the combined one.
+  // That panel has no close button until its contents load. The test makes
+  // the button open it, the way YouTube's own command does.
+  it("should close a stalled standalone modern transcript panel that has no close button", async (t) => {
+    skipIfBotBlocked(t);
+    try {
+      await switchToMainPage(driver);
+      // Reload to drop the previous test's stalled request and fetch wrapper.
+      if (!(await reloadVideo(driver, t, TEST_VIDEO.url, "06b-skeleton-page"))) return;
+
+      const stateBefore = await getTranscriptPanelState(driver);
+      await delayTranscriptPanelRequests(driver, null);
+      const hasStandalonePanel = await driver.executeScript(`
+        const setVisibility = (visibility) => document
+          .querySelector('ytd-engagement-panel-section-list-renderer[target-id="PAmodern_transcript_view"]')
+          .dispatchEvent(new CustomEvent('yt-action', { bubbles: true, composed: true, detail: {
+            actionName: 'yt-change-engagement-panel-visibility-action',
+            args: [{ changeEngagementPanelVisibilityAction: { targetId: 'PAmodern_transcript_view', visibility } }],
+            optionalAction: false,
+            returnValue: [],
+          } }));
+        window.addEventListener('click', (event) => {
+          if (!event.target.closest('ytd-video-description-transcript-section-renderer button')) return;
+          event.stopImmediatePropagation();
+          event.preventDefault();
+          setVisibility('ENGAGEMENT_PANEL_VISIBILITY_EXPANDED');
+          window.__e2eStandalonePanelExpanded = document
+            .querySelector('ytd-engagement-panel-section-list-renderer[target-id="PAmodern_transcript_view"]')
+            .getAttribute('visibility') === 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED';
+        }, true);
+        return !!document.querySelector('ytd-engagement-panel-section-list-renderer[target-id="PAmodern_transcript_view"]');
+      `);
+      assert.ok(hasStandalonePanel, "The page should have the standalone modern transcript panel");
+
+      const result = await requestTranscriptFromExtension(driver);
+      assert.ok(!result.error, `Transcript request failed: ${result.error}`);
+      assert.strictEqual(result.cues.length, 0, "No cues expected while the transcript request is stalled");
+
+      // YouTube's command expands the panel without requesting its contents,
+      // so it stays in the same headerless loading state as a stalled one.
+      const [panelExpanded, hasCloseButton] = await driver.executeScript(`
+        return [window.__e2eStandalonePanelExpanded, !!document.querySelector('ytd-engagement-panel-section-list-renderer[target-id="PAmodern_transcript_view"] #visibility-button button')];
+      `);
+      assert.ok(panelExpanded, "The transcript button should have expanded the standalone panel");
+      assert.ok(!hasCloseButton, "The loading standalone panel should have no close button");
+
+      assertExtensionPanelClosed(stateBefore, await getTranscriptPanelState(driver));
+    } catch (e) {
+      await saveDiagnostics(driver, "06b-close-headerless-transcript-panel");
+      throw e;
+    }
+  });
+
   it("should leave an already open, still loading transcript panel open when scraping it", async (t) => {
     skipIfBotBlocked(t);
     try {

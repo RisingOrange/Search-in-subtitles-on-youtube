@@ -803,6 +803,42 @@
     };
   }
 
+  // The standalone modern panel (PAmodern_transcript_view) gets its header,
+  // close button included, only from its content request, so while that
+  // request is slow or failed it has no close button. YouTube's own
+  // visibility action still closes it and restores the page layout; setting
+  // the visibility attribute directly would leave the layout in panel mode.
+  function closePanel(panel) {
+    const closeBtn = panel.querySelector('#visibility-button button');
+    if (closeBtn) {
+      closeBtn.click();
+      return true;
+    }
+
+    const targetId = panel.getAttribute('target-id');
+    if (!targetId) return false;
+
+    const detail = {
+      actionName: 'yt-change-engagement-panel-visibility-action',
+      args: [{
+        changeEngagementPanelVisibilityAction: {
+          targetId,
+          visibility: 'ENGAGEMENT_PANEL_VISIBILITY_HIDDEN',
+        },
+      }],
+      optionalAction: false,
+      returnValue: [],
+    };
+    // Firefox hides a content script's objects from page code unless cloned
+    // into the page.
+    panel.dispatchEvent(new CustomEvent('yt-action', {
+      bubbles: true,
+      composed: true,
+      detail: typeof cloneInto === 'function' ? cloneInto(detail, document.defaultView) : detail,
+    }));
+    return true;
+  }
+
   function waitForDomMatch(findMatch, maxWait) {
     return new Promise((resolve) => {
       let done = false;
@@ -877,9 +913,7 @@
         : await scrapeOldTranscriptUI(panel);
     } finally {
       // Close before un-hiding, so the panel never flashes into view.
-      const closeBtn = openedPanel?.querySelector('#visibility-button button');
-      if (closeBtn) {
-        closeBtn.click();
+      if (openedPanel && closePanel(openedPanel)) {
         await new Promise(r => setTimeout(r, 300));
       }
       if (restoreHiddenPanel) restoreHiddenPanel();
