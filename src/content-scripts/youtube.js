@@ -306,8 +306,12 @@
 
       try {
         const result = await getPlayerCaptions();
-        // setup() already reset the state for the visit that dropped the scrape.
-        if (result.transcriptCues === null) return;
+        // The scrape was dropped on a video change. A fresh scrape may have set
+        // the state since, so only clear the "loading" this handler sets.
+        if (result.transcriptCues === null) {
+          if (state.TRANSCRIPT_STATE === "loading") state.TRANSCRIPT_STATE = "idle";
+          return;
+        }
         const cues = result.transcriptCues;
 
         if (helpers.getVideoId() !== videoId) {
