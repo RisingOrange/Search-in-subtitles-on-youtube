@@ -889,6 +889,11 @@
     }
   }
 
+  // Overlapping callers (the search UI and "Copy transcript") share one
+  // scrape. A second scrape would click the transcript button again, and the
+  // first one's cleanup would close the panel under it.
+  let pendingScrape = null; // { videoId, promise }
+
   // Main function to get player captions
   async function getPlayerCaptions() {
     const videoId = helpers.getVideoId();
@@ -898,15 +903,23 @@
       return { captions: [], transcriptCues: state.TRANSCRIPT_CACHE.cues };
     }
 
-    // Scrape from transcript panel DOM (content script can do this directly)
-    const transcriptCues = await scrapeTranscriptFromDOM();
-
-    if (transcriptCues.length === 0) {
-      console.warn('[YT-Search] No transcript found. The video may not have captions.');
-    } else {
-      cacheTranscript(videoId, transcriptCues);
+    if (pendingScrape?.videoId !== videoId) {
+      const promise = scrapeTranscriptFromDOM()
+        .then((cues) => {
+          if (cues.length === 0) {
+            console.warn('[YT-Search] No transcript found. The video may not have captions.');
+          } else {
+            cacheTranscript(videoId, cues);
+          }
+          return cues;
+        })
+        .finally(() => {
+          if (pendingScrape?.promise === promise) pendingScrape = null;
+        });
+      pendingScrape = { videoId, promise };
     }
 
+    const transcriptCues = await pendingScrape.promise;
     return { captions: [], transcriptCues };
   }
 

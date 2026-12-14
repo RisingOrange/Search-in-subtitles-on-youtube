@@ -58,23 +58,29 @@ async function switchToLoadedExtensionIframe(driver) {
   );
 }
 
-// Ask the content script for the transcript the way the search UI does. This
-// runs the real scraper: the search tests replace Utilities.getSubtitles with
-// a mock, but not the bridge call beneath it.
-async function requestTranscriptFromExtension(driver) {
+// Ask the content script for the transcript the way the search UI does, with
+// `count` requests sent at once. This runs the real scraper: the search tests
+// replace Utilities.getSubtitles with a mock, but not the bridge call beneath it.
+async function requestTranscriptsFromExtension(driver, count) {
   try {
     await switchToLoadedExtensionIframe(driver);
     await driver.manage().setTimeouts({ script: 60000 });
     return await driver.executeAsyncScript(`
-      const done = arguments[arguments.length - 1];
-      Utilities._bridgeCall("YT.GET_PLAYER_CAPTIONS", {}, Utilities.SUBTITLES_TIMEOUT_MS).then(
-        (data) => done({ cues: data.transcriptCues || [] }),
-        (error) => done({ error: String(error) })
+      const [count, done] = arguments;
+      const request = () => Utilities._bridgeCall("YT.GET_PLAYER_CAPTIONS", {}, Utilities.SUBTITLES_TIMEOUT_MS).then(
+        (data) => ({ cues: data.transcriptCues || [] }),
+        (error) => ({ error: String(error) })
       );
-    `);
+      Promise.all(Array.from({ length: count }, request)).then(done);
+    `, count);
   } finally {
     await switchToMainPage(driver);
   }
+}
+
+async function requestTranscriptFromExtension(driver) {
+  const [result] = await requestTranscriptsFromExtension(driver, 1);
+  return result;
 }
 
 describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
@@ -523,6 +529,56 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
       );
     } catch (e) {
       await saveDiagnostics(driver, "07-keep-user-transcript-panel");
+      throw e;
+    }
+  });
+
+  it("should share one scrape between overlapping transcript requests", async (t) => {
+    skipIfBotBlocked(t);
+    try {
+      await switchToMainPage(driver);
+      // Reload to drop the cached transcript and the previous test's fetch wrapper.
+      await openYouTubeVideo(driver, TEST_VIDEO.url);
+      if (driver._botChallengeDetected || driver._navigationTimedOut) {
+        t.skip("YouTube blocked or timed out reloading the video — not an extension bug");
+        return;
+      }
+
+      if (!(await ensureWatchPageHydrated(driver))) {
+        await saveDiagnostics(driver, "08-skeleton-page");
+        assert.fail("YouTube watch page failed to hydrate within the wait + reload budget");
+      }
+      await waitForElement(driver, "ytd-video-description-transcript-section-renderer button", 15000);
+
+      const stateBefore = await getTranscriptPanelState(driver);
+      // Keeps the first scrape waiting on its panel when the second request arrives.
+      await delayTranscriptPanelRequests(4000);
+      await driver.executeScript(`
+        window.__e2eTranscriptButtonClicks = 0;
+        document.addEventListener('click', (event) => {
+          if (event.target.closest?.('ytd-video-description-transcript-section-renderer button')) {
+            window.__e2eTranscriptButtonClicks++;
+          }
+        }, true);
+      `);
+
+      const results = await requestTranscriptsFromExtension(driver, 2);
+      for (const result of results) {
+        assert.ok(!result.error, `Transcript request failed: ${result.error}`);
+        assert.ok(result.cues.length > 0, `Each request should get the transcript, got: ${results.map((r) => r.cues?.length)}`);
+      }
+
+      const clicks = await driver.executeScript("return window.__e2eTranscriptButtonClicks");
+      assert.strictEqual(clicks, 1, "Overlapping requests should click the transcript button once");
+
+      const stateAfter = await getTranscriptPanelState(driver);
+      assert.strictEqual(
+        stateAfter.expandedPanelCount,
+        stateBefore.expandedPanelCount,
+        `The panel the extension opened should be closed again, before: ${JSON.stringify(stateBefore)}, after: ${JSON.stringify(stateAfter)}`
+      );
+    } catch (e) {
+      await saveDiagnostics(driver, "08-overlapping-transcript-requests");
       throw e;
     }
   });
