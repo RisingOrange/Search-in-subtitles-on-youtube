@@ -320,8 +320,6 @@
           return;
         }
 
-        state.TRANSCRIPT_CACHE = { videoId, cues };
-        state.TRANSCRIPT_STATE = "ready";
         await this.copyAndShowFeedback(cues, labelEl);
       } catch (e) {
         if (helpers.getVideoId() !== videoId) {
@@ -904,6 +902,9 @@
     if (pendingScrape?.videoId !== videoId) {
       const promise = scrapeTranscriptFromDOM()
         .then((cues) => {
+          // setup() drops a scrape when the video changes. One that ran on
+          // across a visit to another video may have read that video's panel.
+          if (pendingScrape?.promise !== promise) return [];
           if (cues.length === 0) {
             console.warn('[YT-Search] No transcript found. The video may not have captions.');
           } else {
