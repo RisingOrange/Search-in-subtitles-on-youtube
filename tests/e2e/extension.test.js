@@ -547,9 +547,9 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
 
 // The search tests in the first suite use mock subtitles, and its real-scraper
 // tests assert panel handling rather than the scraped cues. This suite checks
-// the cues' text and timestamps, and tests that need YouTube's combined "In
-// this video" panel, on a video whose transcript renders reliably in headless
-// Firefox (YouTube serves it the modern segment UI,
+// the cues' text and timestamps and holds the tests that need YouTube's
+// combined "In this video" panel, on a video whose transcript renders reliably
+// in headless Firefox (YouTube serves it the modern segment UI,
 // transcript-segment-view-model, rather than the old one).
 describe("Modern Transcript UI", { timeout: 600000 }, () => {
   let driver;

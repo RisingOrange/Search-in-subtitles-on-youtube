@@ -306,7 +306,9 @@
 
       try {
         const result = await getPlayerCaptions();
-        const cues = result.transcriptCues || [];
+        // setup() already reset the state for the visit that dropped the scrape.
+        if (result.transcriptCues === null) return;
+        const cues = result.transcriptCues;
 
         if (helpers.getVideoId() !== videoId) {
           state.TRANSCRIPT_STATE = "idle";
@@ -889,7 +891,8 @@
 
   // Overlapping callers (the search UI and "Copy transcript") share one
   // scrape. A second scrape could click the transcript button again, and the
-  // first one's cleanup could close the panel under it.
+  // first one's cleanup could close the panel under it. A scrape dropped on
+  // a video change keeps running, so it can still overlap the next one.
   let pendingScrape = null;
 
   async function getPlayerCaptions() {
@@ -902,9 +905,10 @@
     if (pendingScrape?.videoId !== videoId) {
       const promise = scrapeTranscriptFromDOM()
         .then((cues) => {
-          // setup() drops a scrape when the video changes. One that ran on
-          // across a visit to another video may have read that video's panel.
-          if (pendingScrape?.promise !== promise) return [];
+          // setup() drops the scrape on a video change; one that outlives a
+          // visit to another video may have read that video's panel. Its
+          // callers get null rather than cues.
+          if (pendingScrape?.promise !== promise) return null;
           if (cues.length === 0) {
             console.warn('[YT-Search] No transcript found. The video may not have captions.');
           } else {
