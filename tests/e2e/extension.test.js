@@ -495,11 +495,84 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
     }
   });
 
-  it("should leave an already open, still loading transcript panel open when scraping it", async (t) => {
+  // Some page loads get a transcript button that opens the standalone
+  // PAmodern_transcript_view panel instead of the combined one, and that panel
+  // has no close button until its contents load. The click hook opens it with
+  // YouTube's own command, which doesn't request the contents, so it stays in
+  // that loading state.
+  it("should close a loading standalone modern transcript panel that has no close button", async (t) => {
     skipIfBotBlocked(t);
     try {
       await switchToMainPage(driver);
       // Reload to drop the previous test's stalled request and fetch wrapper.
+      if (!(await reloadVideo(driver, t, TEST_VIDEO.url, "06b-skeleton-page"))) return;
+
+      // The engagement panels can render after the page counts as hydrated.
+      await waitForElement(
+        driver,
+        'ytd-engagement-panel-section-list-renderer[target-id="PAmodern_transcript_view"]',
+        15000
+      ).catch(() => {});
+      const stateBefore = await getTranscriptPanelState(driver);
+      const hasStandalonePanel = await driver.executeScript(`
+        const panel = document.querySelector('ytd-engagement-panel-section-list-renderer[target-id="PAmodern_transcript_view"]');
+        if (!panel) return false;
+        window.__e2eStandalonePanel = panel;
+        window.__e2eStandalonePanelHideActions = 0;
+        panel.addEventListener('yt-action', (event) => {
+          const visibility = event.detail?.args?.[0]?.changeEngagementPanelVisibilityAction?.visibility;
+          if (visibility === 'ENGAGEMENT_PANEL_VISIBILITY_HIDDEN') window.__e2eStandalonePanelHideActions++;
+        });
+        const openStandalonePanel = (event) => {
+          if (!event.target.closest('ytd-video-description-transcript-section-renderer button')) return;
+          window.removeEventListener('click', openStandalonePanel, true);
+          event.stopImmediatePropagation();
+          event.preventDefault();
+          panel.dispatchEvent(new CustomEvent('yt-action', { bubbles: true, composed: true, detail: {
+            actionName: 'yt-change-engagement-panel-visibility-action',
+            args: [{ changeEngagementPanelVisibilityAction: {
+              targetId: 'PAmodern_transcript_view', visibility: 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED',
+            } }],
+            optionalAction: false,
+            returnValue: [],
+          } }));
+          window.__e2eStandalonePanelExpanded = panel.getAttribute('visibility') === 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED';
+        };
+        window.addEventListener('click', openStandalonePanel, true);
+        return true;
+      `);
+      if (!hasStandalonePanel) {
+        t.skip("YouTube served a page without the standalone transcript panel — not an extension bug");
+        return;
+      }
+
+      const result = await requestTranscriptFromExtension(driver);
+      assert.ok(!result.error, `Transcript request failed: ${result.error}`);
+      assert.strictEqual(result.cues.length, 0, "No cues expected while the panel is loading");
+
+      const [panelExpanded, hasCloseButton, hideActions] = await driver.executeScript(`
+        return [
+          window.__e2eStandalonePanelExpanded,
+          !!window.__e2eStandalonePanel.querySelector('#visibility-button button'),
+          window.__e2eStandalonePanelHideActions,
+        ];
+      `);
+      assert.ok(panelExpanded, "The transcript button should have expanded the standalone panel");
+      assert.ok(!hasCloseButton, "The loading standalone panel should have no close button");
+      assert.strictEqual(hideActions, 1, "The extension should close the panel with YouTube's visibility action");
+
+      assertExtensionPanelClosed(stateBefore, await getTranscriptPanelState(driver));
+    } catch (e) {
+      await saveDiagnostics(driver, "06b-close-headerless-transcript-panel");
+      throw e;
+    }
+  });
+
+  it("should leave an already open, still loading transcript panel open when scraping it", async (t) => {
+    skipIfBotBlocked(t);
+    try {
+      await switchToMainPage(driver);
+      // Reload to drop the previous tests' page patches.
       if (!(await reloadVideo(driver, t, TEST_VIDEO.url, "07-skeleton-page"))) return;
 
       // Load the extension's iframe first, so the scrape starts while the

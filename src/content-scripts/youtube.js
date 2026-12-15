@@ -803,6 +803,39 @@
     };
   }
 
+  function closePanel(panel) {
+    const closeBtn = panel.querySelector('#visibility-button button');
+    if (closeBtn) {
+      closeBtn.click();
+      return true;
+    }
+
+    // The standalone panel has no close button until its contents load.
+    // Setting its visibility attribute directly would leave the page layout
+    // in panel mode, so ask YouTube to hide it.
+    if (panel.getAttribute('target-id') !== 'PAmodern_transcript_view') return false;
+
+    const detail = {
+      actionName: 'yt-change-engagement-panel-visibility-action',
+      args: [{
+        changeEngagementPanelVisibilityAction: {
+          targetId: 'PAmodern_transcript_view',
+          visibility: 'ENGAGEMENT_PANEL_VISIBILITY_HIDDEN',
+        },
+      }],
+      optionalAction: false,
+      returnValue: [],
+    };
+    // Firefox page code can't read content-script objects unless they are
+    // cloned into the page.
+    panel.dispatchEvent(new CustomEvent('yt-action', {
+      bubbles: true,
+      composed: true,
+      detail: typeof cloneInto === 'function' ? cloneInto(detail, document.defaultView) : detail,
+    }));
+    return true;
+  }
+
   function waitForDomMatch(findMatch, maxWait) {
     return new Promise((resolve) => {
       let done = false;
@@ -877,9 +910,7 @@
         : await scrapeOldTranscriptUI(panel);
     } finally {
       // Close before un-hiding, so the panel never flashes into view.
-      const closeBtn = openedPanel?.querySelector('#visibility-button button');
-      if (closeBtn) {
-        closeBtn.click();
+      if (openedPanel && closePanel(openedPanel)) {
         await new Promise(r => setTimeout(r, 300));
       }
       if (restoreHiddenPanel) restoreHiddenPanel();
