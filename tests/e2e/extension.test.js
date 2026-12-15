@@ -507,6 +507,12 @@ describe("YouTube Subtitle Search Extension", { timeout: 600000 }, () => {
       // Reload to drop the previous test's stalled request and fetch wrapper.
       if (!(await reloadVideo(driver, t, TEST_VIDEO.url, "06b-skeleton-page"))) return;
 
+      // The engagement panels can render after the page counts as hydrated.
+      await waitForElement(
+        driver,
+        'ytd-engagement-panel-section-list-renderer[target-id="PAmodern_transcript_view"]',
+        15000
+      ).catch(() => {});
       const stateBefore = await getTranscriptPanelState(driver);
       const hasStandalonePanel = await driver.executeScript(`
         const panel = document.querySelector('ytd-engagement-panel-section-list-renderer[target-id="PAmodern_transcript_view"]');
