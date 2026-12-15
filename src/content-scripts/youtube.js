@@ -803,11 +803,6 @@
     };
   }
 
-  // The standalone modern panel (PAmodern_transcript_view) gets its header,
-  // close button included, only from its content request, so while that
-  // request is slow or failed it has no close button. YouTube's own
-  // visibility action still closes it and restores the page layout; setting
-  // the visibility attribute directly would leave the layout in panel mode.
   function closePanel(panel) {
     const closeBtn = panel.querySelector('#visibility-button button');
     if (closeBtn) {
@@ -815,22 +810,24 @@
       return true;
     }
 
-    const targetId = panel.getAttribute('target-id');
-    if (!targetId) return false;
+    // The standalone panel has no close button until its contents load.
+    // Setting its visibility attribute directly would leave the page layout
+    // in panel mode, so ask YouTube to hide it.
+    if (panel.getAttribute('target-id') !== 'PAmodern_transcript_view') return false;
 
     const detail = {
       actionName: 'yt-change-engagement-panel-visibility-action',
       args: [{
         changeEngagementPanelVisibilityAction: {
-          targetId,
+          targetId: 'PAmodern_transcript_view',
           visibility: 'ENGAGEMENT_PANEL_VISIBILITY_HIDDEN',
         },
       }],
       optionalAction: false,
       returnValue: [],
     };
-    // Firefox hides a content script's objects from page code unless cloned
-    // into the page.
+    // Firefox page code can't read content-script objects unless they are
+    // cloned into the page.
     panel.dispatchEvent(new CustomEvent('yt-action', {
       bubbles: true,
       composed: true,
